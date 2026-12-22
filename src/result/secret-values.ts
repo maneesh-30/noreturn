@@ -4,8 +4,11 @@
  */
 
 /** Names that are almost always a real secret. */
-const STRONG_KEY =
-  /token|secret|passw|pwd|api[_-]?key|credential|signature|salt|jwt|private[_-]?key|encryption|(^|_)key$/i;
+const STRONG_WORD =
+  /token|secret|passw|pwd|api[_-]?key|credential|signature|salt|jwt|private[_-]?key|encryption/i;
+/** A name that is `KEY`, or ends in `_KEY`. Kept apart from the words above so the anchor is explicit. */
+const STRONG_ENDING = /(?:^|_)key$/i;
+const isStrongKey = (key: string): boolean => STRONG_WORD.test(key) || STRONG_ENDING.test(key);
 /** Names that only sometimes hold a secret (a setting about auth, not the credential itself). */
 const WEAK_KEY = /private|auth|session|cookie/i;
 /** Names that describe a setting about a secret, not the secret: AUTH_DEBUG, TOKEN_TTL, KEY_FILE. */
@@ -41,7 +44,7 @@ function isPlainUrl(url: URL, localOnly: boolean): boolean {
  * only the password is hidden, not the host.
  */
 export function shouldHideValue(key: string, value: string): boolean {
-  const strong = STRONG_KEY.test(key);
+  const strong = isStrongKey(key);
   if (!strong && !WEAK_KEY.test(key)) return false;
   if (SETTING_SUFFIX.test(key) || isBoolean(value)) return false;
   const url = parseUrl(value);
