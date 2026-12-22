@@ -13,9 +13,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && tsc -p tsconfig.build.json",
     "lint": "eslint .",
-    "test": "mkdir -p coverage && node --test --test-concurrency=1 --experimental-test-coverage --test-coverage-include=\"src/**/*.ts\" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \"test/**/*.test.ts\""
+    "test": "mkdir -p coverage && node --test --test-concurrency=3 --experimental-test-coverage --test-coverage-include=\"src/**/*.ts\" --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \"test/**/*.test.ts\""
   },
   "dependencies": {
+    "@future-agi/omega-core": "1.7.0",
     "pg": "^8.23.1"
   },
   "devDependencies": {
