@@ -3,11 +3,15 @@ import { runCheck } from './commands/check.ts';
 import type { ExitCode } from './result/build.ts';
 import { describeError } from './util/text.ts';
 
-export const USAGE = `Usage: noreturn check --config <file> --out <folder>
+export const USAGE = `Usage:
+  noreturn check --config <file> --out <folder>
+  noreturn night --target <file> --state <folder>
 
-Tests whether an old and a new version of an app can share one database.
+check tests whether an old and a new version of an app can share one database.
+night runs the overnight loop: map, plan, fix, certify and report. Run it again with the
+same --state folder to continue after a stop.
 
-Exit codes: 0 no break found, 1 break found, 2 could not test.`;
+Exit codes: 0 no break found, 1 break found or a person is needed, 2 could not test.`;
 
 interface Io {
   out: (line: string) => void;
@@ -29,6 +33,14 @@ export async function main(argv: string[], io: Io = defaultIo): Promise<ExitCode
     (values.help === true ? io.out : io.err)(USAGE);
     return values.help === true ? 0 : 2;
   }
+  if (command === 'night') {
+    if (values.target === undefined || values.state === undefined) {
+      io.err(`Both --target and --state are required.\n${USAGE}`);
+      return 2;
+    }
+    const { runNight } = await import('./night/run.ts');
+    return runNight({ targetPath: values.target, stateDir: values.state, log: io.out });
+  }
   if (command !== 'check') {
     io.err(`Unknown command "${command}".\n${USAGE}`);
     return 2;
@@ -47,6 +59,8 @@ function parseCliArgs(argv: string[]) {
     options: {
       config: { type: 'string' },
       out: { type: 'string' },
+      target: { type: 'string' },
+      state: { type: 'string' },
       help: { type: 'boolean', short: 'h' },
     },
   });
