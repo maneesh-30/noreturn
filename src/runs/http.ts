@@ -3,7 +3,7 @@ import path from 'node:path';
 import { CouldNotTestError } from '../errors.ts';
 import type { ActionConfig, FormPart, SeedValues } from '../types.ts';
 import { describeError, shortText } from '../util/text.ts';
-import { fillDeep, fillTemplate } from './template.ts';
+import { fillDeep, fillTemplate, newUniqueValue, UNIQUE_KEY } from './template.ts';
 
 export const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -41,13 +41,29 @@ function accepted(action: ActionConfig, status: number): boolean {
   return action.expectStatus === undefined ? status >= 200 && status < 300 : status === action.expectStatus;
 }
 
+/**
+ * Every request is sent on a connection of its own. Each stage starts a version on the same port as
+ * the stage before, and a pooled connection to the stopped server would fail the first request of the
+ * new stage: a false break. A header from the config cannot turn this off.
+ */
+export function withConnectionClose(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    if (name.toLowerCase() !== 'connection') out[name] = value;
+  }
+  out.connection = 'close';
+  return out;
+}
+
 /** Sends one configured request. A network failure is a result (status 0), not an exception. */
 export async function sendAction(
   baseUrl: string,
   action: ActionConfig,
-  seed: SeedValues,
+  seedValues: SeedValues,
   timeoutMs = REQUEST_TIMEOUT_MS,
 ): Promise<SentRequest> {
+  // One {{unique}} per request: new each time, and the same everywhere inside this request.
+  const seed: SeedValues = { ...seedValues, [UNIQUE_KEY]: newUniqueValue() };
   const path = fillTemplate(action.path, seed);
   const headers: Record<string, string> = {};
   for (const [name, value] of Object.entries(action.headers)) {
@@ -66,7 +82,7 @@ export async function sendAction(
   try {
     const response = await fetch(`${baseUrl}${path}`, {
       method: action.method,
-      headers,
+      headers: withConnectionClose(headers),
       body,
       redirect: 'manual',
       signal: AbortSignal.timeout(timeoutMs),

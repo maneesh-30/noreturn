@@ -11,6 +11,7 @@ import type {
   VersionConfig,
   VersionName,
 } from '../types.ts';
+import { placeholderNames, UNIQUE_KEY } from '../runs/template.ts';
 import { asObject, noUnknownKeys, readInt, readPath, readString, type Issues, type Raw } from './read.ts';
 
 const METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'];
@@ -169,6 +170,9 @@ function parseCheck(raw: unknown, index: number, issues: Issues): CheckConfig | 
   noUnknownKeys(obj, ['name', 'sql'], where, issues);
   const name = readString(obj, 'name', where, issues);
   const sql = readString(obj, 'sql', where, issues);
+  if (sql !== undefined && placeholderNames(sql).includes(UNIQUE_KEY)) {
+    issues.push(`${where}.sql uses {{${UNIQUE_KEY}}}, which only a request has: a check has no request to give it a value`);
+  }
   return name === undefined || sql === undefined ? undefined : { name, sql };
 }
 

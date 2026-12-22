@@ -1,6 +1,7 @@
 import net from 'node:net';
 import { CouldNotTestError, VersionStartError } from '../errors.ts';
 import type { VersionName } from '../types.ts';
+import { withConnectionClose } from '../runs/http.ts';
 import { describeError, sleep } from '../util/text.ts';
 import type { ManagedProcess } from './process.ts';
 
@@ -33,7 +34,7 @@ export async function waitForHealth(
       throw new VersionStartError(version, `The ${version} version exited before it was healthy: ${proc.tail()}`);
     }
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(2000) });
+      const response = await fetch(url, { headers: withConnectionClose({}), signal: AbortSignal.timeout(2000) });
       await response.arrayBuffer();
       if (response.ok) return;
     } catch {
