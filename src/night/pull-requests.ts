@@ -3,6 +3,7 @@ import { runCommand } from '../lab/process.ts';
 import { shortText, sleep as realSleep } from '../util/text.ts';
 import { RetryableError } from './errors.ts';
 import { isRecord } from './json.ts';
+import { pushRepository } from './remote-repo.ts';
 import { growingWait, isTransientText, retryTransient } from './transient.ts';
 import type { Target } from './target.ts';
 
@@ -11,7 +12,7 @@ export interface PullRequest {
   url: string;
 }
 
-/** Right after a push GitHub's API may not see the branch yet. Only `pr create` treats these texts as lag. */
+/** Right after a push GitHub's API can lag and not see the branch yet. Only `pr create` treats these texts as lag. (The same texts also appear when gh asks the wrong repository, so every call names `--repo`.) */
 const BRANCH_NOT_SEEN = /sha can.t be blank|ref must be a branch/i;
 const ALREADY_EXISTS = /already exists/i;
 /** Waits for lag, so that the default tries cover at least two minutes: 135 seconds. */
@@ -56,9 +57,24 @@ export function createGhPullRequests(
   env: NodeJS.ProcessEnv,
   sleep: (ms: number) => Promise<void> = realSleep,
 ): PullRequests {
+  let repoLookup: Promise<string[]> | undefined;
+
+  /** `--repo HOST/OWNER/NAME` for the repository the remote pushes to; nothing for a local path. Looked up once; a failed lookup is tried again. */
+  function repoArgs(): Promise<string[]> {
+    repoLookup ??= pushRepository(target).then(
+      (found) => (found.kind === 'hosted' ? ['--repo', found.repo] : []),
+      (error: unknown) => {
+        repoLookup = undefined;
+        throw error;
+      },
+    );
+    return repoLookup;
+  }
+
   async function run(args: string[]): Promise<GhResult> {
+    const repo = await repoArgs();
     const result = await runCommand(target.gh.command, {
-      args: [...target.gh.args, ...args],
+      args: [...target.gh.args, ...args.slice(0, 2), ...repo, ...args.slice(2)],
       cwd: target.repo,
       env,
       timeoutMs: 120_000,

@@ -399,12 +399,13 @@ describe('branch prefix, optional token and the disk to measure', () => {
 });
 
 describe('--plan-only', () => {
-  function gitRepo(): string {
+  function gitRepo(remoteAddress = '/somewhere/remote.git'): string {
     const repo = tmp();
     const git = (...args: string[]): void => {
       execFileSync(gitBinary(), ['-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'commit.gpgsign=false', ...args], { cwd: repo });
     };
     git('init', '-q', '-b', 'main');
+    git('remote', 'add', 'origin', remoteAddress);
     writeFileSync(path.join(repo, 'a.txt'), '1');
     git('add', '-A');
     git('commit', '-q', '-m', 'one');
@@ -469,6 +470,20 @@ describe('--plan-only', () => {
     const { text } = await plan([targetFile(gitRepo(), { freeSpacePath: drive, minFreeGb: 1_000_000 })]);
     assert.match(text, new RegExp(`PROBLEM\\s+free disk at ${drive.replaceAll('/', '\\/')}: [0-9.]+ GB \\(this target needs 1000000 GB\\)`));
     assert.match(text, /branches: noreturn\/target\/r<N>-\.\.\./);
+  });
+
+  it('prints the repository that pull requests go to', async () => {
+    const hosted = await plan([targetFile(gitRepo('git@github.com:owner/name.git'), {})]);
+    assert.match(hosted.text, /ok\s+pull requests go to github\.com\/owner\/name \(remote origin\)/);
+    assert.equal(hosted.code, 0, hosted.text);
+    const local = await plan([targetFile(gitRepo(), {})]);
+    assert.match(local.text, /ok\s+pull requests: remote origin is a local path/);
+    const odd = await plan([targetFile(gitRepo('https://user:ghp_secret@github.com/justowner'), {})]);
+    assert.match(odd.text, /PROBLEM\s+pull requests: .*remote "origin"/);
+    assert.doesNotMatch(odd.text, /ghp_secret|justowner/);
+    assert.equal(odd.code, 2);
+    const off = await plan([targetFile(gitRepo('git@github.com:owner/name.git'), { publish: false })]);
+    assert.doesNotMatch(off.text, /pull requests go to/);
   });
 
   it('lists two targets with one prefix on one repo as a problem', async () => {

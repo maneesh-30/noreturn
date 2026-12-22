@@ -8,6 +8,7 @@ import { gitBinary } from '../util/git-binary.ts';
 import { resolveCommit } from './git.ts';
 import { realFreeGb, spaceFolder } from './disk.ts';
 import { branchPrefixOf, claimBranchPrefix, loadTarget, type Target } from './target.ts';
+import { pushRepository } from './remote-repo.ts';
 import { targetNames } from './run.ts';
 import type { NightOptions } from './run.ts';
 
@@ -49,6 +50,16 @@ function steps(target: Target): string[] {
   ];
 }
 
+async function repositoryLine(target: Target): Promise<Line> {
+  try {
+    const found = await pushRepository(target);
+    if (found.kind === 'hosted') return { ok: true, text: `pull requests go to ${found.repo} (remote ${target.remote})` };
+    return { ok: true, text: `pull requests: remote ${target.remote} is a local path, so gh gets no --repo` };
+  } catch (error) {
+    return { ok: false, text: `pull requests: ${describeError(error)}` };
+  }
+}
+
 async function targetLines(target: Target, stateDir: string | undefined): Promise<Line[]> {
   const lines: Line[] = [];
   const tool = (label: string, command: string): void => {
@@ -79,6 +90,7 @@ async function targetLines(target: Target, stateDir: string | undefined): Promis
   }
   if (target.publish) {
     tool('gh', target.gh.command);
+    lines.push(await repositoryLine(target));
     const auth = await runCommand(target.gh.command, { args: [...target.gh.args, 'auth', 'status'], cwd: target.repo, env: process.env, timeoutMs: 30_000 });
     lines.push({ ok: !auth.timedOut && auth.code === 0, text: `gh sign-in: ${!auth.timedOut && auth.code === 0 ? 'signed in' : 'not signed in (gh auth status failed)'}` });
     if (target.sonar.kind === 'sonarcloud') {
