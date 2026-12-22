@@ -18,6 +18,20 @@ export function describeError(error: unknown): string {
   return shortText(String(error));
 }
 
+/** Removes every `char` from the end of the text. Plain string handling, linear in the text. */
+export function trimEndChar(text: string, char: string): string {
+  let end = text.length;
+  while (end > 0 && text.charAt(end - 1) === char) end -= 1;
+  return text.slice(0, end);
+}
+
+/** Removes every `char` from the start and the end of the text. */
+export function trimChar(text: string, char: string): string {
+  let start = 0;
+  while (start < text.length && text.charAt(start) === char) start += 1;
+  return trimEndChar(text.slice(start), char);
+}
+
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }

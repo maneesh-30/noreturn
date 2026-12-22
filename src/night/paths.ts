@@ -55,7 +55,9 @@ export function globToRegExp(glob: string): RegExp {
 }
 
 export function normalizePath(file: string): string {
-  return file.replace(/\\/g, '/').replace(/^(\.\/)+/, '');
+  let text = file.replaceAll('\\', '/');
+  while (text.startsWith('./')) text = text.slice(2);
+  return text;
 }
 
 export interface PathViolation {

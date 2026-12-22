@@ -15,7 +15,8 @@ export interface Rejection {
 
 /** A mapper check must be one read-only select. Returns the problem, or undefined. */
 export function sqlProblem(sql: string): string | undefined {
-  const text = sql.trim().replace(/;\s*$/, '');
+  const trimmed = sql.trim();
+  const text = trimmed.endsWith(';') ? trimmed.slice(0, -1).trimEnd() : trimmed;
   if (!/^(select|with)\b/i.test(text)) return 'must start with select or with';
   if (text.includes(';')) return 'must be one statement';
   if (/--|\/\*/.test(text)) return 'must not contain comments';

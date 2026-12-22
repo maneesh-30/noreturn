@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { CouldNotTestError } from '../errors.ts';
+import { gitBinary } from '../util/git-binary.ts';
 import { describeError, shortText } from '../util/text.ts';
 import { RetryableError } from './errors.ts';
 import { isTransientText } from './transient.ts';
@@ -11,7 +12,7 @@ const execFileAsync = promisify(execFile);
 const BASE_ARGS = ['-c', 'user.name=noreturn', '-c', 'user.email=noreturn@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null'];
 
 function run(cwd: string, args: string[]): Promise<{ stdout: string }> {
-  return execFileAsync('git', [...BASE_ARGS, ...args], {
+  return execFileAsync(gitBinary(), [...BASE_ARGS, ...args], {
     cwd,
     maxBuffer: 64 * 1024 * 1024,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
@@ -68,6 +69,6 @@ export async function isAncestor(repo: string, ancestor: string, descendant: str
 /** The commit the remote has for a branch, or undefined when it has none. */
 export async function remoteHead(repo: string, remote: string, branch: string): Promise<string | undefined> {
   const out = await git(repo, ['ls-remote', '--heads', remote, `refs/heads/${branch}`]);
-  const sha = out.split(/\s+/)[0];
+  const sha = out.trim().split(/[ \t]/, 1)[0];
   return sha === undefined || sha === '' ? undefined : sha;
 }
