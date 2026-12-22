@@ -1,3 +1,4 @@
+import { UNIQUE_KEY } from '../runs/template.ts';
 import { parseConfig } from '../config/parse.ts';
 import { ConfigError } from '../errors.ts';
 import { dataBlock, extractJson, isRecord } from './json.ts';
@@ -28,7 +29,8 @@ function unknownPlaceholders(value: unknown, seedKeys: string[]): string[] {
   const missing = new Set<string>();
   for (const match of JSON.stringify(value).matchAll(PLACEHOLDER)) {
     const key = match[1];
-    if (key !== undefined && !seedKeys.includes(key)) missing.add(key);
+    // `unique` is built in: every request that is sent gets a new value.
+    if (key !== undefined && key !== UNIQUE_KEY && !seedKeys.includes(key)) missing.add(key);
   }
   return [...missing];
 }
@@ -102,6 +104,7 @@ export function mapperInput(parts: { actionNames: string[]; checkNames: string[]
     `Existing action names: ${JSON.stringify(parts.actionNames)}`,
     `Existing check names: ${JSON.stringify(parts.checkNames)}`,
     `seed values you may use as {{name}}: ${JSON.stringify(parts.seedKeys)}`,
+    `built in, for requests only: {{${UNIQUE_KEY}}} is a new value in every request`,
     dataBlock('changed files (git diff --stat)', parts.stat),
     dataBlock('code and schema differences', parts.diff),
   ].join('\n\n');
