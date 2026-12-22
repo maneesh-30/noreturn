@@ -2,7 +2,7 @@
   "name": "noreturn",
   "version": "0.1.0",
   "private": true,
-  "description": "Night Shift hackathon project",
+  "description": "Command-line tool, work in progress",
   "type": "module",
   "bin": {
     "noreturn": "dist/bin.js"
