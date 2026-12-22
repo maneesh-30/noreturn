@@ -109,7 +109,7 @@ export async function writeScenario(pg: TestPostgres, input: ScenarioInput): Pro
 export async function runScenario(pg: TestPostgres, input: ScenarioInput): Promise<ScenarioRun> {
   const { dir, configPath, outDir } = await writeScenario(pg, input);
   const lines: string[] = [];
-  const exitCode = await runCheck({ configPath, outDir, log: (line) => lines.push(line) });
+  const exitCode = await runCheck({ configPath, outDir, outRoot: dir, log: (line) => lines.push(line) });
   const result = JSON.parse(await readFile(path.join(outDir, 'result.json'), 'utf8')) as ResultFile;
   return { exitCode, result, lines, outDir, dir, configPath };
 }

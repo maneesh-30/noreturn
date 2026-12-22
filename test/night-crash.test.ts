@@ -22,6 +22,8 @@ const lab = useScenarioPostgres();
 
 function runChild(fixture: NightFixture): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
   const child = spawn(process.execPath, [BIN, 'night', '--target', fixture.targetPath, '--state', fixture.stateDir], {
+    // --state must stay inside the current folder, so the child runs from the fixture's folder.
+    cwd: fixture.root,
     stdio: 'ignore',
     env: process.env,
   });

@@ -256,9 +256,22 @@ describe('SonarQube gate', () => {
     Promise.resolve({ ok: status < 300, status, json: () => Promise.resolve(body) });
   const gateBody = (status: string) => ({ projectStatus: { status } });
 
-  function gate(replies: (() => ReturnType<FetchFn>)[], seen: string[] = []) {
+  type Reply = () => ReturnType<FetchFn>;
+  interface Routes {
+    list?: Reply[];
+    status?: Reply[];
+    issues?: Reply[];
+  }
+  const listBody = (sha: string | undefined, key = '7') => ({ pullRequests: [{ key, ...(sha === undefined ? {} : { commit: { sha } }) }] });
+  const SHA = 'new0000000000000000000000000000000000001';
+  const OLD = 'old0000000000000000000000000000000000001';
+  const pr = { pullRequest: 7, branch: 'b', sha: SHA };
+  const ready: Routes = { list: [() => answer(listBody(SHA))] };
+
+  /** The list of pull requests, the gate status and the issues are three different requests. */
+  function gate(routes: Routes, seen: string[] = []) {
     let clock = 0;
-    let call = 0;
+    const calls = { list: 0, status: 0, issues: 0 };
     return createSonarCloudGate(settings, {
       token: 'sonar-token-1',
       now: () => clock,
@@ -268,8 +281,10 @@ describe('SonarQube gate', () => {
       },
       fetchFn: (url, init) => {
         seen.push(`${url} ${init.headers.authorization ?? ''}`);
-        const reply = replies[Math.min(call, replies.length - 1)];
-        call += 1;
+        const kind = url.includes('project_pull_requests') ? 'list' : url.includes('project_status') ? 'status' : 'issues';
+        const replies = routes[kind] ?? [() => answer({})];
+        const reply = replies[Math.min(calls[kind], replies.length - 1)];
+        calls[kind] += 1;
         return reply ? reply() : answer({});
       },
     });
@@ -277,43 +292,97 @@ describe('SonarQube gate', () => {
 
   it('asks the project status of the pull request and passes only on OK', async () => {
     const seen: string[] = [];
-    const result = await gate([() => answer(gateBody('NONE')), () => answer(gateBody('OK'))], seen).gate({ pullRequest: 7, branch: 'b' });
+    const result = await gate(
+      { list: [() => answer(listBody(undefined)), () => answer(listBody(SHA))], status: [() => answer(gateBody('NONE')), () => answer(gateBody('OK'))] },
+      seen,
+    ).gate(pr);
     assert.equal(result.passed, true);
-    assert.match(seen[0] ?? '', /^https:\/\/sonarcloud\.io\/api\/qualitygates\/project_status\?projectKey=proj&pullRequest=7 Bearer sonar-token-1$/);
-    assert.equal(seen.length, 2);
+    assert.match(seen[0] ?? '', /^https:\/\/sonarcloud\.io\/api\/project_pull_requests\/list\?project=proj Bearer sonar-token-1$/);
+    assert.match(seen[2] ?? '', /^https:\/\/sonarcloud\.io\/api\/qualitygates\/project_status\?projectKey=proj&pullRequest=7 Bearer sonar-token-1$/);
+  });
+
+  it('never uses the gate of an older commit: old OK first, then the new commit is ERROR', async () => {
+    // After attempt 2 is pushed, SonarQube still shows attempt 1 (and its OK) until the new analysis ends.
+    let shown = OLD;
+    let lists = 0;
+    const seen: string[] = [];
+    const result = await gate(
+      {
+        list: [
+          () => {
+            lists += 1;
+            if (lists >= 3) shown = SHA;
+            return answer(listBody(shown));
+          },
+        ],
+        status: [() => answer(gateBody(shown === OLD ? 'OK' : 'ERROR'))],
+      },
+      seen,
+    ).gate(pr);
+    assert.deepEqual([result.status, result.passed], ['ERROR', false]);
+    assert.equal(lists, 3, 'it waited while the pull request still showed the old commit');
+    assert.equal(seen.filter((line) => line.includes('project_status')).length, 1, 'the status was read once, for the new commit');
+  });
+
+  it('is not passed when SonarQube keeps showing another commit until the deadline', async () => {
+    const seen: string[] = [];
+    const result = await gate({ list: [() => answer(listBody(OLD))], status: [() => answer(gateBody('OK'))] }, seen).gate(pr);
+    assert.deepEqual([result.status, result.passed], ['TIMEOUT', false]);
+    assert.match(result.detail, /new0000000/);
+    assert.ok(!seen.some((line) => line.includes('project_status')), 'the old commit\'s OK was never read');
+    const missing = await gate({ list: [() => answer(listBody(SHA, '99'))], status: [() => answer(gateBody('OK'))] }).gate(pr);
+    assert.deepEqual([missing.status, missing.passed], ['TIMEOUT', false]);
   });
 
   it('never passes on ERROR, WARN, NONE, an HTTP error or a failure to fetch', async () => {
     for (const status of ['ERROR', 'WARN']) {
-      const result = await gate([() => answer(gateBody(status))]).gate({ pullRequest: 1, branch: 'b' });
+      const result = await gate({ ...ready, status: [() => answer(gateBody(status))] }).gate(pr);
       assert.deepEqual([result.status, result.passed], [status, false]);
     }
-    const timeout = await gate([() => answer(gateBody('NONE'))]).gate({ pullRequest: 1, branch: 'b' });
+    const timeout = await gate({ ...ready, status: [() => answer(gateBody('NONE'))] }).gate(pr);
     assert.deepEqual([timeout.status, timeout.passed], ['TIMEOUT', false]);
-    const none = await gate([() => answer({})]).gate({ pullRequest: 1, branch: 'b' });
+    const none = await gate({ ...ready, status: [() => answer({})] }).gate(pr);
     assert.equal(none.passed, false);
-    const http = await gate([() => answer({}, 500)]).gate({ pullRequest: 1, branch: 'b' });
+    const http = await gate({ ...ready, status: [() => answer({}, 500)] }).gate(pr);
     assert.deepEqual([http.status, http.passed], ['FETCH_ERROR', false]);
-    const thrown = await gate([() => Promise.reject(new Error('offline'))]).gate({ pullRequest: 1, branch: 'b' });
+    const listHttp = await gate({ list: [() => answer({}, 503)] }).gate(pr);
+    assert.deepEqual([listHttp.status, listHttp.passed], ['FETCH_ERROR', false]);
+    const refused = await gate({ ...ready, status: [() => answer({}, 403)] }).gate(pr);
+    assert.deepEqual([refused.status, refused.passed], ['FETCH_ERROR', false]);
+    const thrown = await gate({ list: [() => Promise.reject(new Error('offline'))] }).gate(pr);
     assert.deepEqual([thrown.status, thrown.passed], ['FETCH_ERROR', false]);
     assert.match(thrown.detail, /offline/);
   });
 
+  it('waits out a failed request, with a growing wait, instead of giving up at the first one', async () => {
+    const seen: string[] = [];
+    const result = await gate(
+      { list: [() => answer({}, 502), () => Promise.reject(new Error('socket hang up')), () => answer(listBody(SHA))], status: [() => answer(gateBody('OK'))] },
+      seen,
+    ).gate(pr);
+    assert.equal(result.passed, true);
+    assert.equal(seen.length, 4);
+  });
+
   it('reads open issues and returns nothing when they cannot be read', async () => {
-    const issues = await gate([() => answer({ issues: [{ key: 'K', rule: 'r', severity: 'MAJOR', component: 'c', line: 3, message: 'm' }, 5] })]).openIssues({ pullRequest: 1, branch: 'b' });
+    const issues = await gate({ issues: [() => answer({ issues: [{ key: 'K', rule: 'r', severity: 'MAJOR', component: 'c', line: 3, message: 'm' }, 5] })] }).openIssues(pr);
     assert.deepEqual(issues, [{ key: 'K', rule: 'r', severity: 'MAJOR', component: 'c', line: 3, message: 'm' }]);
-    assert.deepEqual(await gate([() => answer({}, 500)]).openIssues({ pullRequest: 1, branch: 'b' }), []);
-    assert.deepEqual(await gate([() => answer({ issues: 'x' })]).openIssues({ pullRequest: 1, branch: 'b' }), []);
-    assert.deepEqual(await gate([() => Promise.reject(new Error('x'))]).openIssues({ pullRequest: 1, branch: 'b' }), []);
+    assert.deepEqual(await gate({ issues: [() => answer({}, 500)] }).openIssues(pr), []);
+    assert.deepEqual(await gate({ issues: [() => answer({}, 404)] }).openIssues(pr), []);
+    assert.deepEqual(await gate({ issues: [() => answer({ issues: 'x' })] }).openIssues(pr), []);
+    assert.deepEqual(await gate({ issues: [() => Promise.reject(new Error('x'))] }).openIssues(pr), []);
+    // One dropped request does not lose the issues.
+    const again = await gate({ issues: [() => answer({}, 503), () => answer({ issues: [{ key: 'A', rule: 'r', severity: 'MINOR', component: 'c', message: 'm' }] })] }).openIssues(pr);
+    assert.deepEqual(again.map((issue) => issue.key), ['A']);
   });
 
   it('a fake gate plays statuses from a file', async () => {
     const file = path.join(tmp(), 'g.json');
     writeFileSync(file, JSON.stringify({ statuses: ['ERROR', 'OK'], issues: [] }));
     const fake = createFakeSonarGate({ kind: 'fake', script: file });
-    assert.equal((await fake.gate({ pullRequest: 1, branch: 'b' })).passed, false);
-    assert.equal((await fake.gate({ pullRequest: 1, branch: 'b' })).passed, true);
-    assert.deepEqual(await fake.openIssues({ pullRequest: 1, branch: 'b' }), []);
+    assert.equal((await fake.gate(pr)).passed, false);
+    assert.equal((await fake.gate(pr)).passed, true);
+    assert.deepEqual(await fake.openIssues(pr), []);
   });
 });
 

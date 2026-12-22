@@ -4,6 +4,13 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 
 const [stateFile, ...rest] = process.argv.slice(2);
 const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : { prs: [] };
+// state.failures: how many of the next calls fail like a dropped connection.
+if (state.failures > 0) {
+  state.failures -= 1;
+  writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  console.error('error connecting to api.github.com: dial tcp: lookup api.github.com: no such host');
+  process.exit(1);
+}
 const option = (name) => {
   const index = rest.indexOf(name);
   return index >= 0 ? rest[index + 1] : undefined;

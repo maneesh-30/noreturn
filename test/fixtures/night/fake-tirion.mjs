@@ -15,7 +15,11 @@ writeFileSync(counterFile, String(count + 1));
 appendFileSync(path.join(dir, 'prompts.jsonl'), `${JSON.stringify({ attempt: count + 1, cwd: process.cwd(), args, prompt })}\n`);
 const entry = script.attempts[Math.min(count, script.attempts.length - 1)];
 
-if (entry.killParent) {
+if (entry.transient) {
+  // The connection dropped before Tirion did any work.
+  console.error(entry.transient);
+  process.exit(1);
+} else if (entry.killParent) {
   // Simulates `kill -9` of the night run in the middle of a fix, and then hangs like a stuck child.
   writeFileSync(path.join(dir, 'hung.pid'), String(process.pid));
   process.kill(process.ppid, 'SIGKILL');

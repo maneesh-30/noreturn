@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { runNight } from '../../src/night/run.ts';
+import { runNight, type NightDeps } from '../../src/night/run.ts';
 import { freePort, type TestPostgres } from './postgres.ts';
 
 const FIXTURES = path.resolve(import.meta.dirname, '../fixtures');
@@ -17,6 +17,8 @@ export interface TirionAttempt {
   ops?: unknown[];
   killParent?: boolean;
   exit?: number;
+  /** Tirion stops with this message and changes nothing, like a lost connection. */
+  transient?: string;
 }
 
 /** The good fix: the old version stops failing on a status it does not know. */
@@ -42,6 +44,9 @@ export interface NightSetup {
   planner?: unknown[];
   mapper?: unknown;
   allowedPaths?: string[];
+  /** The next calls to the fake `gh` fail like a dropped connection. */
+  ghFailures?: number;
+  blockedRetries?: number;
 }
 
 export interface NightFixture {
@@ -183,7 +188,10 @@ export function createNightFixture(pg: TestPostgres, ports: { old: number; new: 
     maxAttempts: setup.maxAttempts ?? 3,
     maxReleases: 3,
     usageLimit: { waitMs: 1, maxWaits: 3 },
+    retry: { baseMs: 1, maxTries: 2 },
+    blockedRetries: setup.blockedRetries ?? 3,
   };
+  if (setup.ghFailures !== undefined) writeJson(ghState, { prs: [], failures: setup.ghFailures });
   const targetPath = path.join(root, 'target.json');
   writeJson(targetPath, target);
   return {
@@ -207,9 +215,17 @@ export async function newPorts(): Promise<{ old: number; new: number }> {
   return { old: first, new: second };
 }
 
-export async function runInProcess(fixture: NightFixture): Promise<{ exitCode: number; lines: string[] }> {
+export async function runInProcess(fixture: NightFixture, deps: NightDeps = {}): Promise<{ exitCode: number; lines: string[] }> {
   const lines: string[] = [];
-  const exitCode = await runNight({ targetPath: fixture.targetPath, stateDir: fixture.stateDir, log: (line) => lines.push(line) });
+  const exitCode = await runNight(
+    {
+      targetPath: fixture.targetPath,
+      stateDir: fixture.stateDir,
+      stateRoot: fixture.root,
+      log: (line) => lines.push(line),
+    },
+    deps,
+  );
   return { exitCode, lines };
 }
 
