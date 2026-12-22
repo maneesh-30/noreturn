@@ -2,6 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { Finding, OrdinaryBug, PointOfNoReturn, Verdict } from '../judge/verdict.ts';
 import type { Answer, CheckRecord, RequestRecord, RunData, StageInfo } from '../types.ts';
+import { resolveInside } from '../util/safe-path.ts';
 import type { Redactor } from './redact.ts';
 
 export type ExitCode = 0 | 1 | 2;
@@ -65,10 +66,14 @@ export function buildResult(input: {
   return result;
 }
 
-/** Writes `result.json` with every known secret removed. Returns the file path. */
-export async function writeResult(outDir: string, result: ResultFile, redactor: Redactor): Promise<string> {
-  await mkdir(outDir, { recursive: true });
-  const file = path.join(outDir, 'result.json');
+/**
+ * Writes `result.json` with every known secret removed. Returns the file path.
+ * `outDir` must resolve to a folder inside `root`; anything else is refused before a file is made.
+ */
+export async function writeResult(root: string, outDir: string, result: ResultFile, redactor: Redactor): Promise<string> {
+  const safeDir = resolveInside(root, outDir, '--out');
+  await mkdir(safeDir, { recursive: true });
+  const file = path.join(safeDir, 'result.json');
   await writeFile(file, `${JSON.stringify(redactor.redactDeep(result), null, 2)}\n`, 'utf8');
   return file;
 }

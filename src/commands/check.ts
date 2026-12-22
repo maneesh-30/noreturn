@@ -1,4 +1,3 @@
-import path from 'node:path';
 import { loadConfig } from '../config/load.ts';
 import { CouldNotTestError } from '../errors.ts';
 import { judge } from '../judge/judge.ts';
@@ -10,12 +9,15 @@ import { Redactor } from '../result/redact.ts';
 import { formatReport } from '../result/report.ts';
 import { executeRuns } from '../runs/runner.ts';
 import { emptyRunData } from '../types.ts';
+import { resolveInside } from '../util/safe-path.ts';
 import { describeError } from '../util/text.ts';
 
 export interface CheckOptions {
   configPath: string;
   outDir: string;
   log: (line: string) => void;
+  /** The folder `--out` must stay inside. Default: the current working folder. */
+  outRoot?: string;
   /** Run only the old-alone and new-alone stages. */
   aloneOnly?: boolean;
 }
@@ -42,6 +44,14 @@ export async function runCheck(options: CheckOptions): Promise<ExitCode> {
   let lab: Lab | undefined;
   let verdict: Verdict | undefined;
   let failure: string | undefined;
+  const outRoot = options.outRoot ?? process.cwd();
+  try {
+    // Refused before the lab touches anything: a bad --out must not cost a whole run.
+    resolveInside(outRoot, options.outDir, '--out');
+  } catch (error) {
+    options.log(describeError(error));
+    return 2;
+  }
   const removeHandlers = cleanupOnSignal(() => lab);
   try {
     const config = await loadConfig(options.configPath);
@@ -65,7 +75,7 @@ export async function runCheck(options: CheckOptions): Promise<ExitCode> {
   });
   let file: string | undefined;
   try {
-    file = await writeResult(path.resolve(options.outDir), result, redactor);
+    file = await writeResult(outRoot, options.outDir, result, redactor);
   } catch (error) {
     result.exitCode = 2;
     result.warnings.push(`Could not write result.json: ${describeError(error)}`);
