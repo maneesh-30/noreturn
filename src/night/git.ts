@@ -1,0 +1,70 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { CouldNotTestError } from '../errors.ts';
+import { describeError, shortText } from '../util/text.ts';
+
+const execFileAsync = promisify(execFile);
+
+/** Hooks from the target repo are switched off: its files are data, not code we run. */
+const BASE_ARGS = ['-c', 'user.name=noreturn', '-c', 'user.email=noreturn@localhost', '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null'];
+
+function run(cwd: string, args: string[]): Promise<{ stdout: string }> {
+  return execFileAsync('git', [...BASE_ARGS, ...args], {
+    cwd,
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+  });
+}
+
+export async function git(cwd: string, args: string[]): Promise<string> {
+  try {
+    return (await run(cwd, args)).stdout.trim();
+  } catch (error) {
+    const stderr = (error as { stderr?: unknown }).stderr;
+    const detail = typeof stderr === 'string' && stderr.trim() !== '' ? stderr : describeError(error);
+    throw new CouldNotTestError(`git ${args.slice(0, 2).join(' ')} failed: ${shortText(detail, 300)}`);
+  }
+}
+
+/** True when the command exits 0. Any other result, including a missing ref, is false. */
+export async function gitSucceeds(cwd: string, args: string[]): Promise<boolean> {
+  try {
+    await run(cwd, args);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveCommit(repo: string, ref: string): Promise<string> {
+  return git(repo, ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`]);
+}
+
+export async function branchExists(repo: string, branch: string): Promise<boolean> {
+  return gitSucceeds(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]);
+}
+
+/** Stages and commits everything that is not ignored. Returns the commit that is HEAD afterwards. */
+export async function commitAll(worktree: string, message: string): Promise<string> {
+  await git(worktree, ['add', '-A']);
+  if (!(await gitSucceeds(worktree, ['diff', '--cached', '--quiet']))) {
+    await git(worktree, ['commit', '-q', '-m', message]);
+  }
+  return git(worktree, ['rev-parse', 'HEAD']);
+}
+
+export async function changedPaths(worktree: string, base: string, head: string): Promise<string[]> {
+  const out = (await run(worktree, ['diff', '--name-only', '--no-renames', '-z', base, head])).stdout;
+  return out.split('\0').filter((line) => line !== '');
+}
+
+export async function isAncestor(repo: string, ancestor: string, descendant: string): Promise<boolean> {
+  return gitSucceeds(repo, ['merge-base', '--is-ancestor', ancestor, descendant]);
+}
+
+/** The commit the remote has for a branch, or undefined when it has none. */
+export async function remoteHead(repo: string, remote: string, branch: string): Promise<string | undefined> {
+  const out = await git(repo, ['ls-remote', '--heads', remote, `refs/heads/${branch}`]);
+  const sha = out.split(/\s+/)[0];
+  return sha === undefined || sha === '' ? undefined : sha;
+}
