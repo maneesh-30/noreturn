@@ -104,8 +104,10 @@ export interface RunData {
   checks: CheckRecord[];
   /** Things the plan knows it did not test. */
   notes: string[];
+  /** The names (never the values) the seed command printed, so proposals can be checked against them. */
+  seedKeys: string[];
 }
 
 export function emptyRunData(): RunData {
-  return { stages: [], writes: [], requests: [], checks: [], notes: [] };
+  return { stages: [], writes: [], requests: [], checks: [], notes: [], seedKeys: [] };
 }

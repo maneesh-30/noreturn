@@ -25,6 +25,7 @@ export interface ResultFile {
   stages: StageInfo[];
   requests: RequestRecord[];
   checks: CheckRecord[];
+  seedKeys: string[];
 }
 
 export function exitCodeFor(verdict: Verdict | undefined): ExitCode {
@@ -57,6 +58,7 @@ export function buildResult(input: {
     stages: data.stages,
     requests: data.requests,
     checks: data.checks,
+    seedKeys: data.seedKeys,
   };
   if (failure !== undefined) result.error = failure;
   if (verdict?.pointOfNoReturn !== undefined) result.pointOfNoReturn = verdict.pointOfNoReturn;

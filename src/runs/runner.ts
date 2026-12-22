@@ -15,6 +15,7 @@ async function prepare(ctx: StageContext, withNewUpdate: boolean): Promise<void>
   await ctx.lab.freshDatabase();
   await ctx.lab.migrate('old');
   ctx.seed = await ctx.lab.seed();
+  ctx.data.seedKeys = Object.keys(ctx.seed);
   if (withNewUpdate) await ctx.lab.migrate('new');
 }
 
@@ -80,9 +81,13 @@ async function runWrite(lab: Lab, data: RunData, write: ActionConfig): Promise<v
 }
 
 /** Runs every stage in order. Results are added to `data` as they happen, so a stop keeps them. */
-export async function executeRuns(lab: Lab, data: RunData): Promise<void> {
+export async function executeRuns(lab: Lab, data: RunData, options: { aloneOnly?: boolean } = {}): Promise<void> {
   await runAlone(lab, data, 'old');
   await runAlone(lab, data, 'new');
+  if (options.aloneOnly === true) {
+    data.notes.push('Only the two alone stages were run; nothing about sharing a database was tested.');
+    return;
+  }
   await runUpdatedDatabase(lab, data);
   const writes = lab.config.actions.filter((action) => action.kind === 'write' && action.versions.includes('new'));
   if (writes.length === 0) {

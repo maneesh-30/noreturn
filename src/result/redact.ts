@@ -53,6 +53,7 @@ export class Redactor {
     }
     return result
       .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${HIDDEN}`)
+      .replace(/\b(?:gh[pousr]_|github_pat_|sq[pua]_|sk-)[A-Za-z0-9_-]{16,}/g, HIDDEN)
       .replace(/(\b[a-z][a-z0-9+.-]*:\/\/[^:/\s@]*:)[^@\s]+@/gi, `$1${HIDDEN}@`);
   }
 

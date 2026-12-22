@@ -6,6 +6,25 @@ const STOP_GRACE_MS = 3000;
 /** Every process this tool started and has not seen close. Nothing else is ever signalled. */
 const active = new Set<ManagedProcess>();
 
+/** Told about every process this tool starts and ends, so a restart can find leftovers. */
+export interface ProcessObserver {
+  started(info: { pid: number; command: string; cwd: string }): void;
+  ended(pid: number): void;
+}
+
+let observer: ProcessObserver | undefined;
+
+export function setProcessObserver(next: ProcessObserver | undefined): void {
+  observer = next;
+}
+
+export interface SpawnExtras {
+  /** When set, `command` is the program and these are its arguments; no shell is used. */
+  args?: string[];
+  /** Text written to the process's standard input, then closed. */
+  input?: string;
+}
+
 export interface CommandResult {
   code: number | null;
   stdout: string;
@@ -21,10 +40,20 @@ export class ManagedProcess {
   private isClosed = false;
   private spawnError: Error | undefined;
 
-  constructor(command: string, cwd: string, env: NodeJS.ProcessEnv) {
+  constructor(command: string, cwd: string, env: NodeJS.ProcessEnv, extras: SpawnExtras = {}) {
+    const stdin = extras.input === undefined ? 'ignore' : 'pipe';
     // detached gives the command its own process group, so stop() reaches everything it spawned.
-    this.child = spawn(command, { cwd, env, shell: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    this.child =
+      extras.args === undefined
+        ? spawn(command, { cwd, env, shell: true, detached: true, stdio: [stdin, 'pipe', 'pipe'] })
+        : spawn(command, extras.args, { cwd, env, shell: false, detached: true, stdio: [stdin, 'pipe', 'pipe'] });
     active.add(this);
+    const pid = this.child.pid;
+    if (pid !== undefined) observer?.started({ pid, command, cwd });
+    if (extras.input !== undefined) {
+      this.child.stdin?.on('error', () => undefined);
+      this.child.stdin?.end(extras.input);
+    }
     this.child.stdout?.on('data', (chunk: Buffer) => {
       this.out = (this.out + chunk.toString()).slice(-OUTPUT_LIMIT);
     });
@@ -35,6 +64,7 @@ export class ManagedProcess {
       const finish = (): void => {
         this.isClosed = true;
         active.delete(this);
+        if (pid !== undefined) observer?.ended(pid);
         resolve();
       };
       this.child.once('error', (error) => {
@@ -98,9 +128,12 @@ export class ManagedProcess {
 
 export async function runCommand(
   command: string,
-  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number },
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeoutMs: number; args?: string[]; input?: string },
 ): Promise<CommandResult> {
-  const proc = new ManagedProcess(command, options.cwd, options.env);
+  const extras: SpawnExtras = {};
+  if (options.args !== undefined) extras.args = options.args;
+  if (options.input !== undefined) extras.input = options.input;
+  const proc = new ManagedProcess(command, options.cwd, options.env, extras);
   const finished = await proc.waitForClose(options.timeoutMs);
   if (!finished) await proc.stop();
   return { code: proc.exitCode, stdout: proc.stdout, stderr: proc.stderr, timedOut: !finished };

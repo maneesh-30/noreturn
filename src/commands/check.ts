@@ -16,6 +16,8 @@ export interface CheckOptions {
   configPath: string;
   outDir: string;
   log: (line: string) => void;
+  /** Run only the old-alone and new-alone stages. */
+  aloneOnly?: boolean;
 }
 
 /** On Ctrl-C or a stop signal: remove the database, stop what we started, and exit with 2. */
@@ -45,7 +47,7 @@ export async function runCheck(options: CheckOptions): Promise<ExitCode> {
     const config = await loadConfig(options.configPath);
     lab = new Lab(config, redactor);
     await lab.open();
-    await executeRuns(lab, data);
+    await executeRuns(lab, data, { aloneOnly: options.aloneOnly === true });
     verdict = judge(data);
   } catch (error) {
     failure = error instanceof CouldNotTestError ? error.message : `Unexpected error: ${describeError(error)}`;
