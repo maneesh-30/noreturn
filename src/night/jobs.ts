@@ -4,12 +4,13 @@ import { writeFile } from 'node:fs/promises';
 import { ensureCheckout } from './checkouts.ts';
 import { NO_ADDITIONS, loadTemplate, runPairCheck, saveMapped, type Mapped } from './check-runner.ts';
 import { stateSub, type NightContext } from './context.ts';
-import { git, resolveCommit } from './git.ts';
+import { git, isAncestor, resolveCommit } from './git.ts';
+import type { ReleaseContext } from './fix-manager.ts';
 import { mapperInput, parseProposals, validateProposals, type Rejection } from './mapper.ts';
 import { PlanError } from './errors.ts';
 import { parsePlan, plannerInput, type ReleaseSpec } from './planner.ts';
 import { acceptReport, fallbackReport, renderReport, reporterInput } from './reporter.ts';
-import { ReleaseRun, ensureReleaseBranch, type ReleaseOutcome } from './release.ts';
+import { NEW_VERSION_NOTE, ReleaseRun, ensureReleaseBranch, type ReleaseOutcome } from './release.ts';
 import { describeError, shortText } from '../util/text.ts';
 import { growingWait } from './transient.ts';
 
@@ -73,6 +74,14 @@ async function refsOf(ctx: NightContext): Promise<Refs> {
   }));
 }
 
+/** The code and schema differences in the target's `map.paths`, cut to the size limit. */
+async function mapPathsDiff(ctx: NightContext, refs: Refs): Promise<string> {
+  const pathspec = ctx.target.mapPaths.map((pattern) => `:(glob)${pattern}`);
+  if (pathspec.length === 0) return '';
+  const diff = await git(ctx.target.repo, ['diff', refs.oldSha, refs.newSha, '--', ...pathspec]);
+  return diff.slice(0, ctx.target.mapMaxChars);
+}
+
 interface MapStep {
   accepted: Mapped;
   rejected: Rejection[];
@@ -84,8 +93,7 @@ async function proposeAndCheck(ctx: NightContext, refs: Refs, dirs: { old: strin
   let proposals: Mapped;
   try {
     const stat = await git(target.repo, ['diff', '--stat', refs.oldSha, refs.newSha]);
-    const pathspec = target.mapPaths.map((pattern) => `:(glob)${pattern}`);
-    const diff = pathspec.length === 0 ? '' : await git(target.repo, ['diff', refs.oldSha, refs.newSha, '--', ...pathspec]);
+    const diff = await mapPathsDiff(ctx, refs);
     const actions = Array.isArray(template.actions) ? (template.actions as { name?: string }[]) : [];
     const checks = Array.isArray(template.mustHold) ? (template.mustHold as { name?: string }[]) : [];
     const input = mapperInput({
@@ -93,7 +101,7 @@ async function proposeAndCheck(ctx: NightContext, refs: Refs, dirs: { old: strin
       checkNames: checks.map((c) => c.name ?? ''),
       seedKeys,
       stat,
-      diff: diff.slice(0, target.mapMaxChars),
+      diff,
     });
     proposals = parseProposals(await ctx.agents.run('mapper', 'map', input));
   } catch (error) {
@@ -179,10 +187,11 @@ async function planJob(ctx: NightContext): Promise<JobOutput> {
   const baseline = ctx.jobs.get<BaselineSummary>('baseline', 'run');
   const plan = await ctx.jobs.memo<PlanResult>('plan', 'releases', async () => {
     const stat = await git(ctx.target.repo, ['diff', '--stat', refs.oldSha, refs.newSha]);
+    const diff = await mapPathsDiff(ctx, refs);
     let issues: string | undefined;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
-        const reply = await ctx.agents.run('planner', 'plan', plannerInput({ baseline, stat, ...(issues === undefined ? {} : { issues }) }));
+        const reply = await ctx.agents.run('planner', 'plan', plannerInput({ baseline, stat, diff, ...(issues === undefined ? {} : { issues }) }));
         return { ok: true, releases: parsePlan(reply, ctx.target.maxReleases) };
       } catch (error) {
         issues = describeError(error);
@@ -218,7 +227,17 @@ async function releaseJob(ctx: NightContext, id: JobId): Promise<JobOutput> {
   const job = `release-${index}`;
   let outcome = ctx.jobs.get<ReleaseOutcome>(job, 'outcome');
   if (outcome?.status !== 'merged') {
-    outcome = await new ReleaseRun(ctx, index, spec).run();
+    const refs = await refsOf(ctx);
+    const before = releases[index - 2];
+    const beforeOutcome = ctx.jobs.get<ReleaseOutcome>(`release-${index - 1}`, 'outcome');
+    const info: ReleaseContext = {
+      oldSha: refs.oldSha,
+      newSha: refs.newSha,
+      ...(before !== undefined && beforeOutcome?.status === 'merged'
+        ? { previous: { title: before.title, goal: before.goal, sha: beforeOutcome.sha } }
+        : {}),
+    };
+    outcome = await new ReleaseRun(ctx, index, spec, info).run();
     if (outcome.status === 'merged') ctx.jobs.set(job, 'outcome', outcome);
   }
   // Only a block by a network problem can be tried again; a restart looks at this note.
@@ -243,7 +262,7 @@ async function releaseJob(ctx: NightContext, id: JobId): Promise<JobOutput> {
   }
   const detail =
     outcome.status === 'merged'
-      ? `${spec.title}: merged ${outcome.sha.slice(0, 10)} into ${ctx.target.releaseBranch} after ${outcome.attempts} attempt(s).`
+      ? `${spec.title}: merged ${outcome.sha.slice(0, 10)} into ${ctx.target.releaseBranch} after ${outcome.attempts} attempt(s).${spec.startFrom === 'new' ? ` ${NEW_VERSION_NOTE}` : ''}`
       : outcome.status === 'waiting-for-sonarqube'
         ? `${spec.title}: waiting for SonarQube. Branch ${outcome.branch} holds ${outcome.sha.slice(0, 10)}; nothing was merged.`
         : `${spec.title}: ${outcome.reason}${retryable ? ` (still blocked after ${id.retries ?? 0} new tries; a restart tries it again)` : ''}`;
@@ -253,19 +272,54 @@ async function releaseJob(ctx: NightContext, id: JobId): Promise<JobOutput> {
   return { next: [following], result: { step: job, status: 'merged' } };
 }
 
+/** The index (from 0) of a release that was left blocked by a network problem, or -1. */
+function blockedReleaseIndex(ctx: NightContext): number {
+  return plannedReleases(ctx).findIndex(
+    (_spec, i) => ctx.jobs.get<boolean>(`release-${i + 1}`, 'retryable') === true && ctx.facts.list().some((f) => f.key === `release-${i + 1}` && f.status === 'blocked'),
+  );
+}
+
+/** True when a release is left blocked by a network problem and could be tried again. */
+export function hasBlockedRelease(ctx: NightContext): boolean {
+  return blockedReleaseIndex(ctx) >= 0;
+}
+
 /**
  * After a restart: a release that an earlier run left blocked by a network problem is tried again.
  * Its new jobs get a tag, so they are not mistaken for the finished ones.
  */
 export function resumeBlockedRelease(ctx: NightContext): EnqueueWorkInput | undefined {
-  const blocked = plannedReleases(ctx).findIndex(
-    (_spec, i) => ctx.jobs.get<boolean>(`release-${i + 1}`, 'retryable') === true && ctx.facts.list().some((f) => f.key === `release-${i + 1}` && f.status === 'blocked'),
-  );
+  const blocked = blockedReleaseIndex(ctx);
   if (blocked < 0) return undefined;
   const restarts = (ctx.jobs.get<number>('night', 'restarts') ?? 0) + 1;
   ctx.jobs.set('night', 'restarts', restarts);
   ctx.events.append({ job: `release-${blocked + 1}`, event: 'blocked-release-resumed', result: { restart: restarts } });
   return jobWork('release', blocked + 1, { tag: `s${restarts}` });
+}
+
+interface NewVersionCheck {
+  included: boolean;
+  differing: string[];
+}
+
+const LISTED_FILES = 20;
+
+/** An executed check: is the real new version's commit part of the release branch, and which files still differ from it. */
+async function checkNewVersionIncluded(ctx: NightContext, refs: Refs): Promise<NewVersionCheck> {
+  return ctx.jobs.memo<NewVersionCheck>('final', 'new-version-included', async () => {
+    const tip = `refs/heads/${ctx.target.releaseBranch}`;
+    const included = await isAncestor(ctx.target.repo, refs.newSha, tip);
+    const names = await git(ctx.target.repo, ['diff', '--name-only', tip, refs.newSha]);
+    return { included, differing: names.split('\n').filter((line) => line !== '') };
+  });
+}
+
+function describeNewVersion(refs: Refs, branch: string, check: NewVersionCheck): string {
+  const short = refs.newSha.slice(0, 10);
+  const listed = check.differing.slice(0, LISTED_FILES).join(', ');
+  const more = check.differing.length > LISTED_FILES ? ` and ${check.differing.length - LISTED_FILES} more` : '';
+  const files = check.differing.length === 0 ? 'none' : `${listed}${more}`;
+  return `new version ${short} is ${check.included ? '' : 'NOT '}part of ${branch}; files that differ from it (${check.differing.length}): ${files}`;
 }
 
 async function finalJob(ctx: NightContext, id: JobId): Promise<JobOutput> {
@@ -277,12 +331,15 @@ async function finalJob(ctx: NightContext, id: JobId): Promise<JobOutput> {
     if (outcome?.status === 'merged') shas.push(outcome.sha);
   });
   const last = shas.length - 1;
-  const pairs = [{ name: 'final-last-vs-new', from: shas[last] ?? refs.oldSha, to: refs.newSha, label: 'last release -> real new version' }];
+  const pairs: { name: string; from: string; to: string; label: string }[] = [];
   for (let i = 0; i < last; i += 1) {
     pairs.push({ name: `final-path-${i}`, from: shas[i] ?? '', to: shas[i + 1] ?? '', label: i === 0 ? 'old -> release 1' : `release ${i} -> release ${i + 1}` });
   }
   const answers: string[] = [];
   let allPassed = true;
+  const newVersion = await checkNewVersionIncluded(ctx, refs);
+  answers.push(describeNewVersion(refs, ctx.target.releaseBranch, newVersion));
+  if (!newVersion.included) allPassed = false;
   for (const pair of pairs) {
     const step = await ctx.jobs.memo('final', pair.name, async () => {
       const run = await runPairCheck(ctx, pair.name, await ensureCheckout(ctx, pair.from), await ensureCheckout(ctx, pair.to));
@@ -325,8 +382,9 @@ async function reportJob(ctx: NightContext): Promise<JobOutput> {
     ctx.events.append({ job: 'report', agent: 'reporter', event: 'reporter-unavailable', result: { error: describeError(error) } });
     summary = fallbackReport(facts);
   }
-  const text = renderReport(ctx.redactor.redact(summary), facts, NOT_TESTED);
-  await writeFile(stateSub(ctx, 'report.md'), ctx.redactor.redact(text));
+  // One section per target; the shared report.md is put together from them after each target.
+  const text = renderReport(ctx.redactor.redact(summary), facts, NOT_TESTED, `Target ${ctx.name}`, 2);
+  await writeFile(stateSub(ctx, 'section.md'), ctx.redactor.redact(text));
   const exitCode = exitCodeFromFacts(facts);
   ctx.jobs.set('report', 'result', { exitCode });
   return { next: [], result: { step: 'report', exitCode } };

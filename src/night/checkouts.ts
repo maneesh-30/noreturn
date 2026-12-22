@@ -5,6 +5,7 @@ import { runCommand } from '../lab/process.ts';
 import { shortText } from '../util/text.ts';
 import { scrubbedEnv, stateSub, type NightContext } from './context.ts';
 import { git } from './git.ts';
+import { recordWorktree } from './worktrees.ts';
 
 /** Runs the target's `prepare` command in a checkout (install, link, build helpers). */
 export async function runPrepare(ctx: NightContext, dir: string): Promise<void> {
@@ -24,6 +25,7 @@ export async function ensureCheckout(ctx: NightContext, sha: string): Promise<st
     rmSync(dir, { recursive: true, force: true });
     await git(ctx.target.repo, ['worktree', 'add', '--detach', dir, sha]);
   }
+  recordWorktree(ctx, dir);
   if (!existsSync(marker)) {
     await runPrepare(ctx, dir);
     writeFileSync(marker, sha);

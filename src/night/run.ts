@@ -1,107 +1,261 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statfsSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createWorkQueue, createWorkQueueSqliteEventStore, type ModelProvider } from '@future-agi/omega-core';
+import { CouldNotTestError } from '../errors.ts';
 import type { ExitCode } from '../result/build.ts';
 import { Redactor } from '../result/redact.ts';
 import { resolveInside } from '../util/safe-path.ts';
-import { describeError, sleep as realSleep } from '../util/text.ts';
+import { describeError, shortText, sleep as realSleep } from '../util/text.ts';
 import { AgentRunner } from './agent-runner.ts';
 import type { NightContext } from './context.ts';
 import { EventLog } from './events.ts';
-import { jobWork, resumeBlockedRelease, runJob, type JobId } from './jobs.ts';
+import { HEARTBEAT_MS, Heartbeat } from './heartbeat.ts';
+import { hasBlockedRelease, jobWork, resumeBlockedRelease, runJob, type JobId } from './jobs.ts';
+import { slug } from './json.ts';
+import { planOnly } from './plan-only.ts';
 import { acquireLock, ProcessRegistry } from './processes.ts';
 import { createProvider } from './providers.ts';
 import { createGhPullRequests, type PullRequests } from './pull-requests.ts';
 import { createSonarGate, type SonarGate } from './sonar.ts';
 import { Facts, JobStore } from './state.ts';
-import { loadTarget } from './target.ts';
+import { loadTarget, type Target } from './target.ts';
+import { cleanupWorktrees } from './worktrees.ts';
 
 export interface NightOptions {
-  targetPath: string;
-  stateDir: string;
+  /** One or more target files. They run in this order, each in its own folder under `stateDir`. */
+  targetPaths: string[];
+  /** Required unless `planOnly` is set. */
+  stateDir?: string;
   /** The folder `--state` must stay inside. Default: the current working folder. */
   stateRoot?: string;
+  /** Print the steps and check tools, sign-ins and free space. Changes nothing. */
+  planOnly?: boolean;
   log: (line: string) => void;
 }
 
-/** Replacements for the real model, GitHub and SonarQube, for tests that call the loop in-process. */
+/** Replacements for the real model, GitHub, SonarQube and the disk, for tests that call the loop in-process. */
 export interface NightDeps {
   sleep?: (ms: number) => Promise<void>;
   provider?: ModelProvider;
   prs?: PullRequests;
   sonar?: SonarGate;
+  /** Free disk space, in GB, of the folder that holds the state. */
+  freeGb?: (dir: string) => number;
+  /** How often a `heartbeat` event is written. Default: 5 minutes. */
+  heartbeatMs?: number;
 }
 
 const LEASE_MS = 6 * 3_600_000;
 const RETRY_MS = 500;
 
+export function realFreeGb(dir: string): number {
+  let at = path.resolve(dir);
+  while (!existsSync(at) && path.dirname(at) !== at) at = path.dirname(at);
+  const stats = statfsSync(at);
+  return (Number(stats.bavail) * Number(stats.bsize)) / 1024 ** 3;
+}
+
+/** A folder name for each target file, the same on every run: its file name, made unique when two files share one. */
+export function targetNames(files: string[]): string[] {
+  const used = new Map<string, number>();
+  return files.map((file) => {
+    const base = slug(path.basename(file, path.extname(file)));
+    const seen = (used.get(base) ?? 0) + 1;
+    used.set(base, seen);
+    return seen === 1 ? base : `${base}-${seen}`;
+  });
+}
+
+type TargetStatus = 'not-started' | 'finished' | 'could-not-start' | 'not-started-low-disk' | 'failed';
+
+interface TargetOutcome {
+  name: string;
+  file: string;
+  status: TargetStatus;
+  exitCode: ExitCode;
+  detail: string;
+  /** Blocked by a network problem, or held back for lack of disk: tried again after the other targets. */
+  retry: boolean;
+}
+
+interface Shared {
+  stateDir: string;
+  events: EventLog;
+  redactor: Redactor;
+  heartbeat: Heartbeat;
+  options: NightOptions;
+  deps: NightDeps;
+  sleep: (ms: number) => Promise<void>;
+}
+
 /**
- * The overnight loop. Every job is an item in a SQLite work queue inside the state folder, and every
- * finished step is recorded there, so a killed process continues from the last finished step.
+ * The overnight loop. Every job is an item in a SQLite work queue inside the target's state folder,
+ * and every finished step is recorded there, so a killed process continues from the last finished step.
  */
 export async function runNight(options: NightOptions, deps: NightDeps = {}): Promise<ExitCode> {
+  if (options.planOnly === true) return planOnly(options);
   let lock: ReturnType<typeof acquireLock> | undefined;
   let registry: ProcessRegistry | undefined;
-  let queue: ReturnType<typeof createWorkQueue> | undefined;
+  let heartbeat: Heartbeat | undefined;
+  let events: EventLog | undefined;
+  const startedAt = Date.now();
+  let exitCode: ExitCode = 2;
   try {
+    if (options.stateDir === undefined) throw new CouldNotTestError('--state is required.');
+    if (options.targetPaths.length === 0) throw new CouldNotTestError('At least one --target is required.');
     const stateDir = resolveInside(options.stateRoot ?? process.cwd(), options.stateDir, '--state');
-    const target = await loadTarget(options.targetPath);
     mkdirSync(stateDir, { recursive: true });
     lock = acquireLock(stateDir);
     const redactor = new Redactor();
     redactor.addEntries(process.env);
-    const events = new EventLog(stateDir, redactor);
+    events = new EventLog(stateDir, redactor);
+    const names = targetNames(options.targetPaths);
+    // The start and the end of every process, so a restart shows in the log.
+    events.append({ job: 'start', event: 'process-start', result: { pid: process.pid, targets: names } });
     registry = new ProcessRegistry(stateDir);
     events.append({ job: 'start', event: 'leftovers-stopped', result: { pids: registry.reapLeftovers() } });
     registry.install();
-    const sleep = deps.sleep ?? realSleep;
-    const provider = deps.provider ?? createProvider(target.provider);
-    const ctx: NightContext = {
-      target,
-      stateDir,
-      jobs: new JobStore(stateDir),
-      facts: new Facts(stateDir),
-      events,
-      redactor,
-      agents: new AgentRunner({ provider, events, waitMs: target.usageLimit.waitMs, maxWaits: target.usageLimit.maxWaits, sleep }),
-      prs: deps.prs ?? createGhPullRequests(target, process.env, sleep),
-      sonar: deps.sonar ?? createSonarGate(target.sonar),
-      sleep,
-      log: options.log,
+    heartbeat = new Heartbeat(events, deps.heartbeatMs ?? HEARTBEAT_MS);
+    heartbeat.start();
+    const shared: Shared = { stateDir, events, redactor, heartbeat, options, deps, sleep: deps.sleep ?? realSleep };
+
+    const outcomes: TargetOutcome[] = options.targetPaths.map((file, i) => ({
+      name: names[i] ?? `target-${i + 1}`,
+      file,
+      status: 'not-started',
+      exitCode: 2,
+      detail: 'Not started yet.',
+      retry: false,
+    }));
+    // A target that fails or is blocked never stops the next one.
+    for (const outcome of outcomes) {
+      Object.assign(outcome, await runTarget(shared, outcome, false));
+      await writeCombinedReport(shared, outcomes);
+    }
+    // Targets that a network problem blocked, or that lacked disk space, are tried again after the others.
+    for (const outcome of outcomes) {
+      if (!outcome.retry) continue;
+      events.append({ job: 'start', event: 'target-tried-again', target: outcome.name, result: { reason: outcome.detail } });
+      Object.assign(outcome, await runTarget(shared, outcome, true));
+      await writeCombinedReport(shared, outcomes);
+    }
+    options.log(`Report: ${path.join(stateDir, 'report.md')}`);
+    if (outcomes.every((outcome) => outcome.status === 'could-not-start')) {
+      options.log(`Could not run the night loop: ${outcomes[0]?.detail ?? 'no target could be read'}`);
+      exitCode = 2;
+    } else {
+      exitCode = combineExitCodes(outcomes.map((outcome) => outcome.exitCode));
+    }
+    return exitCode;
+  } catch (error) {
+    options.log(`Could not run the night loop: ${describeError(error)}`);
+    exitCode = 2;
+    return 2;
+  } finally {
+    heartbeat?.stop();
+    events?.append({ job: 'end', event: 'process-end', result: { pid: process.pid, exitCode, ranMs: Date.now() - startedAt } });
+    registry?.uninstall();
+    lock?.release();
+  }
+}
+
+/** 1 when a person is needed anywhere, else 2 when something could not be tested, else 0. */
+export function combineExitCodes(codes: ExitCode[]): ExitCode {
+  if (codes.includes(1)) return 1;
+  if (codes.includes(2)) return 2;
+  return 0;
+}
+
+async function runTarget(shared: Shared, outcome: TargetOutcome, final: boolean): Promise<Partial<TargetOutcome>> {
+  const { events, stateDir, deps } = shared;
+  const scoped = events.scoped(outcome.name);
+  let target: Target;
+  try {
+    target = await loadTarget(outcome.file);
+  } catch (error) {
+    const detail = `The target file ${outcome.file} could not be used: ${describeError(error)}`;
+    scoped.append({ job: 'target', event: 'target-could-not-start', result: { detail } });
+    shared.options.log(detail);
+    return { status: 'could-not-start', exitCode: 2, detail, retry: false };
+  }
+  const free = target.minFreeGb > 0 ? (deps.freeGb ?? realFreeGb)(stateDir) : Number.POSITIVE_INFINITY;
+  if (free < target.minFreeGb) {
+    const detail = `Not started: ${free.toFixed(1)} GB free is below the ${target.minFreeGb} GB this target needs (minFreeGb).`;
+    scoped.append({ job: 'target', event: 'target-not-started-low-disk', result: { freeGb: free, minFreeGb: target.minFreeGb, final } });
+    shared.options.log(detail);
+    return { status: 'not-started-low-disk', exitCode: 2, detail, retry: !final };
+  }
+  scoped.append({ job: 'target', event: 'target-started', result: { file: outcome.file, repo: target.repo, final } });
+  try {
+    const result = await runTargetLoop(shared, outcome.name, target, final);
+    scoped.append({ job: 'target', event: 'target-finished', result });
+    return {
+      status: 'finished',
+      exitCode: result.exitCode,
+      detail: result.blocked ? 'A release is blocked by a network problem.' : 'Finished.',
+      retry: !final && result.blocked,
     };
-    queue = createWorkQueue({
-      eventStore: createWorkQueueSqliteEventStore({ databasePath: path.join(stateDir, 'queue.sqlite') }),
-      leaseVisibilityMs: LEASE_MS,
-    });
+  } catch (error) {
+    const detail = `The target stopped with an error: ${describeError(error)}`;
+    scoped.append({ job: 'target', event: 'target-failed', result: { detail } });
+    shared.options.log(detail);
+    return { status: 'failed', exitCode: 2, detail, retry: false };
+  }
+}
+
+async function runTargetLoop(shared: Shared, name: string, target: Target, final: boolean): Promise<{ exitCode: ExitCode; blocked: boolean }> {
+  const { events, redactor, deps, sleep } = shared;
+  const targetDir = path.join(shared.stateDir, 'targets', name);
+  mkdirSync(targetDir, { recursive: true });
+  const scoped = events.scoped(name);
+  const provider = deps.provider ?? createProvider(target.provider);
+  const ctx: NightContext = {
+    target,
+    name,
+    stateDir: targetDir,
+    jobs: new JobStore(targetDir),
+    facts: new Facts(targetDir),
+    events: scoped,
+    redactor,
+    agents: new AgentRunner({ provider, events: scoped, waitMs: target.usageLimit.waitMs, maxWaits: target.usageLimit.maxWaits, sleep }),
+    prs: deps.prs ?? createGhPullRequests(target, process.env, sleep),
+    sonar: deps.sonar ?? createSonarGate(target.sonar),
+    sleep,
+    log: shared.options.log,
+  };
+  const queue = createWorkQueue({
+    eventStore: createWorkQueueSqliteEventStore({ databasePath: path.join(targetDir, 'queue.sqlite') }),
+    leaseVisibilityMs: LEASE_MS,
+  });
+  try {
     // The lock proves no other worker is alive, so a lease that is still open belongs to a dead one.
     const expired = queue.expireLeases({ now: Date.now() + LEASE_MS + 1000 });
-    if (expired.length > 0) events.append({ job: 'start', event: 'leases-recovered', result: { jobs: expired.map((i) => i.idempotencyKey) } });
+    if (expired.length > 0) scoped.append({ job: 'start', event: 'leases-recovered', result: { jobs: expired.map((i) => i.idempotencyKey) } });
     queue.enqueue(jobWork('map'));
     // A restart tries again a release that a network problem blocked, once nothing else is waiting.
     if (!queue.list().some((item) => item.state === 'queued' || item.state === 'leased')) {
       const resume = resumeBlockedRelease(ctx);
       if (resume !== undefined) queue.enqueue(resume);
     }
-    await drain(ctx, queue);
+    await drain(ctx, queue, shared.heartbeat);
     const report = ctx.jobs.get<{ exitCode: ExitCode }>('report', 'result');
-    options.log(`Report: ${path.join(stateDir, 'report.md')}`);
-    return report?.exitCode ?? 1;
-  } catch (error) {
-    options.log(`Could not run the night loop: ${describeError(error)}`);
-    return 2;
+    const blocked = hasBlockedRelease(ctx);
+    // A target that may still be tried again keeps its worktrees until that is done.
+    if (final || !blocked) await cleanupWorktrees(ctx);
+    return { exitCode: report?.exitCode ?? 1, blocked };
   } finally {
-    registry?.uninstall();
-    queue?.close?.();
-    lock?.release();
+    queue.close?.();
   }
 }
 
-async function drain(ctx: NightContext, queue: ReturnType<typeof createWorkQueue>): Promise<void> {
+async function drain(ctx: NightContext, queue: ReturnType<typeof createWorkQueue>, heartbeat: Heartbeat): Promise<void> {
   for (;;) {
     const leased = queue.lease('night-worker');
     if (leased === undefined) {
       const waiting = queue.list().some((item) => item.state === 'queued' || item.state === 'leased');
       if (!waiting) return;
+      heartbeat.current = undefined;
       await ctx.sleep(250);
       continue;
     }
@@ -110,6 +264,7 @@ async function drain(ctx: NightContext, queue: ReturnType<typeof createWorkQueue
     if (typeof item.payload.index === 'number') id.index = item.payload.index;
     if (typeof item.payload.tag === 'string') id.tag = item.payload.tag;
     if (typeof item.payload.retries === 'number') id.retries = item.payload.retries;
+    heartbeat.current = { target: ctx.name, job: item.idempotencyKey, since: Date.now() };
     ctx.events.append({ job: item.idempotencyKey, event: 'job-started', result: { attempt: item.attempts } });
     try {
       const output = await runJob(ctx, item.kind, id);
@@ -124,6 +279,39 @@ async function drain(ctx: NightContext, queue: ReturnType<typeof createWorkQueue
         ctx.facts.add({ key: `job-${item.idempotencyKey}`, job: item.idempotencyKey, status: 'job-dead', detail: describeError(error) });
         queue.enqueue(jobWork('report'));
       }
+    } finally {
+      heartbeat.current = undefined;
     }
   }
+}
+
+const RESULT_WORDS: Record<ExitCode, string> = {
+  0: 'no break found, or everything merged and checked',
+  1: 'a person is needed',
+  2: 'could not be tested',
+};
+
+/** One report.md for every target: an overview, then each target's own section. */
+async function writeCombinedReport(shared: Shared, outcomes: TargetOutcome[]): Promise<void> {
+  const rows = outcomes.map(
+    (outcome) =>
+      `| ${outcome.name} | ${outcome.status} | ${outcome.status === 'not-started' ? 'not yet' : RESULT_WORDS[outcome.exitCode]} | ${shortText(outcome.detail, 160).replaceAll('|', '/')} |`,
+  );
+  const sections = outcomes.map((outcome) => {
+    const file = path.join(shared.stateDir, 'targets', outcome.name, 'section.md');
+    if (outcome.status === 'finished' && existsSync(file)) return readFileSync(file, 'utf8');
+    return `## Target ${outcome.name}\n\n${outcome.detail}\n`;
+  });
+  const text = [
+    '# NoReturn morning report',
+    '',
+    `Targets: ${outcomes.length}. A target that failed or was blocked did not stop the next one.`,
+    '',
+    '| Target | Status | Result | Detail |',
+    '| --- | --- | --- | --- |',
+    ...rows,
+    '',
+    ...sections,
+  ].join('\n');
+  await writeFile(path.join(shared.stateDir, 'report.md'), shared.redactor.redact(text));
 }

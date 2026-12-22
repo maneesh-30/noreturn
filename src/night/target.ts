@@ -2,7 +2,7 @@ import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { asObject, noUnknownKeys, readInt, readString, type Issues, type Raw } from '../config/read.ts';
 import { ConfigError } from '../errors.ts';
-import { describeError } from '../util/text.ts';
+import { describeError, trimEndChar } from '../util/text.ts';
 
 export interface ClaudeProviderSettings {
   kind: 'claude-cli';
@@ -60,12 +60,16 @@ export interface Target {
   /** How many times a release blocked by a network problem is tried again in one run. */
   blockedRetries: number;
   commandTimeoutMs: number;
+  /** A command run in each worktree this target made, once the target is finished. Empty: none. */
+  cleanup: string;
+  /** Below this much free disk a new target is not started. 0: no limit. */
+  minFreeGb: number;
 }
 
 const TOP_KEYS = [
   'repo', 'oldRef', 'newRef', 'releaseBranch', 'remote', 'prepare', 'build', 'allowedPaths', 'check',
   'map', 'tirion', 'gh', 'provider', 'sonar', 'publish', 'maxAttempts', 'maxReleases', 'usageLimit',
-  'commandTimeoutMs', 'retry', 'blockedRetries',
+  'commandTimeoutMs', 'retry', 'blockedRetries', 'cleanup', 'minFreeGb',
 ];
 const REF = /^[A-Za-z0-9_][A-Za-z0-9._/@^~-]*$/;
 const BRANCH = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
@@ -120,14 +124,25 @@ function parseProvider(root: Raw, baseDir: string, issues: Issues): ProviderSett
   return settings;
 }
 
+/** `http://localhost` or `http://127.0.0.1`, with an optional port or path. Plain string handling. */
+function isLocalHttp(url: string): boolean {
+  for (const host of ['http://localhost', 'http://127.0.0.1']) {
+    if (!url.startsWith(host)) continue;
+    const next = url.charAt(host.length);
+    if (next === '' || next === ':' || next === '/') return true;
+  }
+  return false;
+}
+
 function parseSonar(root: Raw, baseDir: string, issues: Issues): SonarSettings {
   const obj = section(root, 'sonar', ['kind', 'projectKey', 'tokenEnv', 'baseUrl', 'pollIntervalMs', 'timeoutMs', 'script'], issues);
   if (obj.kind === 'fake') {
     return { kind: 'fake', script: path.resolve(baseDir, readString(obj, 'script', 'sonar', issues) ?? '') };
   }
   if (obj.kind !== undefined && obj.kind !== 'sonarcloud') issues.push('sonar.kind must be "sonarcloud" or "fake"');
-  const baseUrl = optString(obj, 'baseUrl', 'sonar', issues, 'https://sonarcloud.io').replace(/\/+$/, '');
-  if (!baseUrl.startsWith('https://') && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test(baseUrl)) {
+  let baseUrl = optString(obj, 'baseUrl', 'sonar', issues, 'https://sonarcloud.io');
+  baseUrl = trimEndChar(baseUrl, '/');
+  if (!baseUrl.startsWith('https://') && !isLocalHttp(baseUrl)) {
     issues.push('sonar.baseUrl must be an https URL');
   }
   return {
@@ -197,6 +212,8 @@ export function parseTarget(raw: unknown, baseDir: string): Target {
     },
     blockedRetries: readInt(root, 'blockedRetries', 'target', issues, { min: 0, max: 100, fallback: 8 }) ?? 8,
     commandTimeoutMs: readInt(root, 'commandTimeoutMs', 'target', issues, { min: 1000, max: 7_200_000, fallback: 1_800_000 }) ?? 1_800_000,
+    cleanup: root.cleanup === undefined ? '' : str('cleanup'),
+    minFreeGb: readInt(root, 'minFreeGb', 'target', issues, { min: 0, max: 1_000_000, fallback: 0 }) ?? 0,
   };
   if (issues.length > 0) throw new ConfigError(issues);
   return target;
