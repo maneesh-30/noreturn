@@ -23,6 +23,34 @@ export function parseTaskText(reply: string, spec: ReleaseSpec): string {
   return `${spec.title}: ${spec.goal}`.slice(0, MAX_TASK);
 }
 
+/** Where this release sits in the path, so Tirion can read the real new version and knows what came before. */
+export interface ReleaseContext {
+  oldSha: string;
+  newSha: string;
+  /** The release before this one. Undefined for the first release: its previous version is the old one. */
+  previous?: { title: string; goal: string; sha: string };
+}
+
+function contextLines(spec: ReleaseSpec, context: ReleaseContext): string[] {
+  const before =
+    context.previous === undefined
+      ? `The release before this one is the old version itself (commit ${context.oldSha}).`
+      : `The release before this one is "${context.previous.title}" (commit ${context.previous.sha}). It did this: ${context.previous.goal}`;
+  return [
+    'Where this release sits:',
+    `- ${before}`,
+    `- The old version is commit ${context.oldSha}. The real new version is commit ${context.newSha}.`,
+    `- Read the new version without changing it: \`git show ${context.newSha}:<path>\` and \`git diff ${context.oldSha} ${context.newSha} -- <path>\`.`,
+    ...(spec.startFrom === 'new'
+      ? [
+          `- This worktree already holds the real new version: git merged ${context.newSha} into the release before it. Its own code is already here. Change only what is needed so the pair works together, usually its migrations and defaults. An earlier release may already have added a column or table that the new migration adds again, so make the new migration cope with that.`,
+          '- A migration that an earlier release already shipped cannot be edited. Change the new version\'s migration instead.',
+          '- If every check already passes without a change, change nothing.',
+        ]
+      : ['- This worktree starts from the release before it. Do only what the goal says.']),
+  ];
+}
+
 /**
  * What Tirion actually receives. The fixed rules come from code, after the Fix Manager's wording,
  * so no wording can remove them. The exact failure is repeated verbatim.
@@ -32,12 +60,14 @@ export function buildTirionTask(parts: {
   managerText: string;
   allowedPaths: string[];
   feedback: string | undefined;
+  context?: ReleaseContext;
 }): string {
   return [
     `Release "${parts.spec.title}" (${parts.spec.id}).`,
     '',
     parts.managerText,
     '',
+    ...(parts.context === undefined ? [] : [...contextLines(parts.spec, parts.context), '']),
     `This release must be undoable: ${parts.spec.undo}`,
     '',
     'Fixed rules:',

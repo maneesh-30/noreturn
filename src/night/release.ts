@@ -9,8 +9,9 @@ import { runPairCheck } from './check-runner.ts';
 import { scrubbedEnv, stateSub, type NightContext } from './context.ts';
 import { AttemptsExhaustedError, GateUnavailableError, RetryableError, WaitingForSonarError } from './errors.ts';
 import { growingWait, isTransientText } from './transient.ts';
-import { buildTirionTask, fixManagerInput, parseTaskText } from './fix-manager.ts';
-import { branchExists, changedPaths, commitAll, git, isAncestor, remoteHead } from './git.ts';
+import { buildTirionTask, fixManagerInput, parseTaskText, type ReleaseContext } from './fix-manager.ts';
+import { branchExists, changedPaths, commitAll, git, gitSucceeds, isAncestor, remoteHead } from './git.ts';
+import { recordWorktree } from './worktrees.ts';
 import { slug } from './json.ts';
 import { pathViolations } from './paths.ts';
 import type { ReleaseSpec } from './planner.ts';
@@ -24,6 +25,9 @@ export type ReleaseOutcome =
   | { status: 'blocked'; reason: string; attempts: number; retryable: boolean };
 
 interface Checkpoint {
+  /** The release branch when this release began: the release before it. */
+  previousSha?: string;
+  /** What Tirion's changes are measured against: the previous release, or for "new" the merge commit. */
   baseSha?: string;
   branch?: string;
   prepared?: boolean;
@@ -38,6 +42,10 @@ interface Checkpoint {
 
 const TAIL = 2500;
 
+/** Said in the pull request and in the report for every release that starts from the real new version. */
+export const NEW_VERSION_NOTE =
+  "The new version's own code came in through a git merge (git merge --no-ff -X theirs). It was not judged by our SonarQube gate. The gate judged only what Tirion changed after the merge.";
+
 export async function ensureReleaseBranch(ctx: NightContext, oldSha: string): Promise<void> {
   if (!(await branchExists(ctx.target.repo, ctx.target.releaseBranch))) {
     await git(ctx.target.repo, ['branch', ctx.target.releaseBranch, oldSha]);
@@ -51,6 +59,7 @@ async function ensureReleaseWorktree(ctx: NightContext): Promise<string> {
     rmSync(dir, { recursive: true, force: true });
     await git(ctx.target.repo, ['worktree', 'add', dir, ctx.target.releaseBranch]);
   }
+  recordWorktree(ctx, dir);
   return dir;
 }
 
@@ -66,12 +75,14 @@ export class ReleaseRun {
   private readonly ctx: NightContext;
   private readonly index: number;
   private readonly spec: ReleaseSpec;
+  private readonly info: ReleaseContext;
   private readonly job: string;
 
-  constructor(ctx: NightContext, index: number, spec: ReleaseSpec) {
+  constructor(ctx: NightContext, index: number, spec: ReleaseSpec, info: ReleaseContext) {
     this.ctx = ctx;
     this.index = index;
     this.spec = spec;
+    this.info = info;
     this.job = `release-${index}`;
   }
 
@@ -96,24 +107,46 @@ export class ReleaseRun {
   private async ensureWorktree(): Promise<void> {
     const { target } = this.ctx;
     let cp = this.cp();
-    if (cp.baseSha === undefined) {
+    if (cp.previousSha === undefined) {
       cp = this.patch({
-        baseSha: await git(target.repo, ['rev-parse', '--verify', `refs/heads/${target.releaseBranch}`]),
+        previousSha: await git(target.repo, ['rev-parse', '--verify', `refs/heads/${target.releaseBranch}`]),
         branch: `noreturn/r${this.index}-${slug(this.spec.id)}`,
       });
     }
-    const { baseSha, branch } = cp;
-    if (baseSha === undefined || branch === undefined) throw new Error('release checkpoint is incomplete');
+    const { previousSha, branch } = cp;
+    if (previousSha === undefined || branch === undefined) throw new Error('release checkpoint is incomplete');
     if (!existsSync(path.join(this.worktree, '.git'))) {
       await git(target.repo, ['worktree', 'prune']);
       rmSync(this.worktree, { recursive: true, force: true });
       if (await branchExists(target.repo, branch)) await git(target.repo, ['worktree', 'add', this.worktree, branch]);
-      else await git(target.repo, ['worktree', 'add', '-b', branch, this.worktree, baseSha]);
+      else await git(target.repo, ['worktree', 'add', '-b', branch, this.worktree, previousSha]);
     }
+    recordWorktree(this.ctx, this.worktree);
+    if (cp.baseSha === undefined) cp = this.patch({ baseSha: await this.makeBase(previousSha) });
     if (cp.prepared !== true) {
       await runPrepare(this.ctx, this.worktree);
       this.patch({ prepared: true });
     }
+  }
+
+  /**
+   * The commit Tirion's changes are measured against. For "new" it is the merge of the real new
+   * version into the previous release: git brings in the new version's own code, Tirion only adapts it.
+   */
+  private async makeBase(previousSha: string): Promise<string> {
+    if (this.spec.startFrom !== 'new') return previousSha;
+    const { newSha } = this.info;
+    // After a crash the merge may already be there: the real state decides.
+    if (!(await isAncestor(this.worktree, newSha, 'HEAD'))) {
+      try {
+        await git(this.worktree, ['merge', '--no-ff', '-X', 'theirs', '-m', `noreturn: merge the new version ${newSha.slice(0, 10)}`, newSha]);
+      } catch (error) {
+        await gitSucceeds(this.worktree, ['merge', '--abort']);
+        throw error;
+      }
+      this.event('new-version-merged', { newSha });
+    }
+    return git(this.worktree, ['rev-parse', 'HEAD']);
   }
 
   private async solve(feedbackFromTree: string | undefined): Promise<SolveResult> {
@@ -134,7 +167,7 @@ export class ReleaseRun {
       this.event('fix-manager-unavailable', { error: shortText(String(error), 200) });
       managerText = `${this.spec.title}: ${this.spec.goal}`;
     }
-    const task = buildTirionTask({ spec: this.spec, managerText, allowedPaths: target.allowedPaths, feedback });
+    const task = buildTirionTask({ spec: this.spec, managerText, allowedPaths: target.allowedPaths, feedback, context: this.info });
     const seconds = target.tirion.timeoutSeconds;
     let run: CommandResult;
     for (let waits = 0; ; waits += 1) {
@@ -180,13 +213,16 @@ export class ReleaseRun {
     const { target } = this.ctx;
     const cp = this.cp();
     if (cp.state === 'passed') return { verdict: 'pass', evidence: 'already certified', certificateKind: 'execute' };
-    const { baseSha, solvedSha, branch } = cp;
-    if (baseSha === undefined || solvedSha === undefined || branch === undefined) return this.fail('The release has no commit to check.');
+    const { previousSha, baseSha, solvedSha, branch } = cp;
+    if (previousSha === undefined || baseSha === undefined || solvedSha === undefined || branch === undefined) {
+      return this.fail('The release has no commit to check.');
+    }
     if (cp.tirionOk === false) return this.fail(`Tirion did not finish. ${cp.tirionNote ?? ''}`);
 
     // a. only allowed paths changed
     const changed = await changedPaths(this.worktree, baseSha, solvedSha);
-    if (changed.length === 0) return this.fail('No file was changed. The release needs a code change.');
+    // A "new" release may need no change at all: the real new version can already work with the release before it.
+    if (changed.length === 0 && this.spec.startFrom !== 'new') return this.fail('No file was changed. The release needs a code change.');
     const bad = pathViolations(changed, target.allowedPaths);
     if (bad.length > 0) {
       return this.fail(`These changed paths are not allowed. Revert them:\n${bad.map((v) => `- ${v.path} ${v.reason}`).join('\n')}`);
@@ -202,7 +238,7 @@ export class ReleaseRun {
     this.event('certify-build-ok');
 
     // c. no break between the previous release and this one
-    const previous = await ensureCheckout(this.ctx, baseSha);
+    const previous = await ensureCheckout(this.ctx, previousSha);
     const check = await runPairCheck(this.ctx, `r${this.index}-a${cp.attempts}`, previous, this.worktree);
     if (check.exitCode !== 0 || check.result.answer !== 'no-break-found') {
       return this.fail(`noreturn check between the previous release and this one did not say no-break-found (exit ${check.exitCode}):\n${check.lines.join('\n').slice(0, TAIL)}`);
@@ -210,34 +246,50 @@ export class ReleaseRun {
     this.event('certify-check-ok', { answer: check.result.answer });
 
     // d. the SonarQube gate for the pull request
+    if (changed.length === 0) {
+      // Everything in this release came in through the merge, and the merge is not ours to judge.
+      this.event('gate-skipped', { reason: 'Tirion changed nothing after the merge, so there is nothing of ours for SonarQube to judge.' });
+      this.patch({ state: 'passed', feedback: undefined });
+      return { verdict: 'pass', evidence: 'paths, build and check passed; Tirion changed nothing', certificateKind: 'execute' };
+    }
     if (!target.publish) {
       this.event('waiting-for-sonarqube', { branch, sha: solvedSha });
       throw new WaitingForSonarError('Waiting for SonarQube: publish is off, so nothing was pushed and nothing is merged.');
     }
-    const failure = await this.gate(branch, solvedSha);
+    const failure = await this.gate(branch, solvedSha, previousSha, baseSha);
     if (failure !== undefined) return this.fail(failure);
     this.patch({ state: 'passed', feedback: undefined });
     return { verdict: 'pass', evidence: 'paths, build, check and SonarQube gate all passed', certificateKind: 'execute' };
   }
 
-  /** Returns the failure text, or undefined when the gate is OK. */
-  private async gate(branch: string, sha: string): Promise<string | undefined> {
-    const { target, prs, sonar } = this.ctx;
+  /** Pushes a branch of ours. It is rewritten per attempt, so it is pushed with a lease on what we saw. */
+  private async pushBranch(branch: string, sha: string): Promise<void> {
+    const { target } = this.ctx;
     const published = await remoteHead(target.repo, target.remote, branch);
-    if (published !== sha) {
-      // The attempt branch belongs to this tool and is rewritten per attempt, so it is pushed with a lease on what we saw.
-      const lease = published === undefined ? [] : [`--force-with-lease=refs/heads/${branch}:${published}`];
-      await git(target.repo, ['push', ...lease, target.remote, `${branch}:refs/heads/${branch}`]);
-      this.event('pushed', { branch });
-    }
+    if (published === sha) return;
+    const lease = published === undefined ? [] : [`--force-with-lease=refs/heads/${branch}:${published}`];
+    await git(target.repo, ['push', ...lease, target.remote, `${sha}:refs/heads/${branch}`]);
+    this.event('pushed', { branch });
+  }
+
+  /** Returns the failure text, or undefined when the gate is OK. */
+  private async gate(branch: string, sha: string, previousSha: string, baseSha: string): Promise<string | undefined> {
+    const { target, prs, sonar } = this.ctx;
+    // The pull request is opened against a branch that must exist on the remote. For a "new" release it is
+    // the merge commit, pushed as `noreturn/r<N>-base`, so SonarQube judges exactly what Tirion wrote.
+    const isNew = this.spec.startFrom === 'new';
+    const base = isNew ? `noreturn/r${this.index}-base` : target.releaseBranch;
+    if (isNew) await this.pushBranch(base, baseSha);
+    else if ((await remoteHead(target.repo, target.remote, base)) === undefined) await this.pushBranch(base, previousSha);
+    await this.pushBranch(branch, sha);
     // The real state decides: a pull request that already exists is never opened again.
     let pr = await prs.find(branch);
     if (pr === undefined) {
       pr = await prs.create({
         branch,
-        base: target.releaseBranch,
+        base,
         title: `noreturn: ${this.spec.title}`,
-        body: `Release ${this.index} of the NoReturn plan.\n\nGoal: ${this.spec.goal}\n\nUndo: ${this.spec.undo}`,
+        body: `Release ${this.index} of the NoReturn plan.\n\nGoal: ${this.spec.goal}\n\nUndo: ${this.spec.undo}${isNew ? `\n\n${NEW_VERSION_NOTE}` : ''}`,
       });
       this.event('pull-request-opened', { number: pr.number });
     }

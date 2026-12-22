@@ -21,20 +21,23 @@ export function fallbackReport(facts: Fact[]): string {
   return facts.map((fact) => `- ${fact.key}: ${fact.status}. ${fact.detail}`).join('\n');
 }
 
-export function renderReport(summary: string, facts: Fact[], notTested: string[]): string {
+/** A report, or with `level` 2 one target's section of the combined report. */
+export function renderReport(summary: string, facts: Fact[], notTested: string[], heading = 'NoReturn morning report', level = 1): string {
   const rows = facts.map((fact) => `| ${fact.time} | ${fact.key} | ${fact.status} | ${fact.detail.replace(/\|/g, '/').replace(/\s+/g, ' ')} |`);
+  const mark = '#'.repeat(level);
+  const sub = '#'.repeat(level + 1);
   return [
-    '# NoReturn morning report',
+    `${mark} ${heading}`,
     '',
     summary,
     '',
-    '## Recorded facts',
+    `${sub} Recorded facts`,
     '',
     '| Time | Step | Result | Detail |',
     '| --- | --- | --- | --- |',
     ...rows,
     '',
-    '## Not tested',
+    `${sub} Not tested`,
     '',
     ...notTested.map((line) => `- ${line}`),
     '',

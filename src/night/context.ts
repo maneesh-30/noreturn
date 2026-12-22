@@ -9,6 +9,8 @@ import type { Target } from './target.ts';
 
 export interface NightContext {
   target: Target;
+  /** The target's own name; its state lives in `stateDir`, under the shared `--state` folder. */
+  name: string;
   stateDir: string;
   jobs: JobStore;
   facts: Facts;
