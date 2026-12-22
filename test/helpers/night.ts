@@ -51,6 +51,11 @@ export const adaptNewMigration: TirionAttempt = {
 };
 
 export interface NightSetup {
+  /** Another fixture whose repo, remote and `gh` state this one shares. */
+  sameRepoAs?: NightFixture;
+  releaseBranch?: string;
+  /** Extra settings for the target file, such as `branchPrefix`. */
+  targetExtra?: Record<string, unknown>;
   /** The attempts of every release that has no entry in `byRelease`. */
   attempts: TirionAttempt[];
   /** Attempts of one release, by its id. The default plan's last release changes nothing. */
@@ -141,25 +146,28 @@ export const PLAN_REPLY = {
 /** A git repo with an old and a new commit made from the two fixture apps, a bare remote, and every config file. */
 export function createNightFixture(pg: TestPostgres, ports: { old: number; new: number }, setup: NightSetup): NightFixture {
   const root = mkdtempSync(path.join(tmpdir(), 'noreturn-night-'));
-  const repo = path.join(root, 'repo');
-  const remote = path.join(root, 'remote.git');
-  mkdirSync(repo);
-  gitIn(repo, ['init', '-q', '-b', 'main']);
-  writeFileSync(path.join(repo, '.gitignore'), 'node_modules\n');
-  copyApp('old-app', repo);
-  gitIn(repo, ['add', '-A']);
-  gitIn(repo, ['commit', '-q', '-m', 'old version']);
-  gitIn(repo, ['tag', 'v-old']);
-  copyApp('new-app', repo);
-  gitIn(repo, ['add', '-A']);
-  gitIn(repo, ['commit', '-q', '-m', 'new version']);
-  gitIn(repo, ['tag', 'v-new']);
-  gitIn(root, ['init', '-q', '--bare', remote]);
-  gitIn(repo, ['remote', 'add', 'origin', remote]);
-  gitIn(repo, ['push', '-q', 'origin', 'main']);
+  // `sameRepoAs`: a second target on the very same repo, remote and fake `gh` state.
+  const repo = setup.sameRepoAs?.repo ?? path.join(root, 'repo');
+  const remote = setup.sameRepoAs?.remote ?? path.join(root, 'remote.git');
+  if (setup.sameRepoAs === undefined) {
+    mkdirSync(repo);
+    gitIn(repo, ['init', '-q', '-b', 'main']);
+    writeFileSync(path.join(repo, '.gitignore'), 'node_modules\n');
+    copyApp('old-app', repo);
+    gitIn(repo, ['add', '-A']);
+    gitIn(repo, ['commit', '-q', '-m', 'old version']);
+    gitIn(repo, ['tag', 'v-old']);
+    copyApp('new-app', repo);
+    gitIn(repo, ['add', '-A']);
+    gitIn(repo, ['commit', '-q', '-m', 'new version']);
+    gitIn(repo, ['tag', 'v-new']);
+    gitIn(root, ['init', '-q', '--bare', remote]);
+    gitIn(repo, ['remote', 'add', 'origin', remote]);
+    gitIn(repo, ['push', '-q', 'origin', 'main']);
+  }
 
   const tirionDir = path.join(root, 'tirion');
-  const ghState = path.join(root, 'gh.json');
+  const ghState = setup.sameRepoAs?.ghState ?? path.join(root, 'gh.json');
   const auth = { authorization: 'Bearer {{token}}' };
   writeFileSync(path.join(root, 'old.env'), `API_TOKEN=${TOKEN}\nLIST_STRICT=1\n`);
   writeFileSync(path.join(root, 'new.env'), `API_TOKEN=${TOKEN}\nFINISH_STATUS=archived\n`);
@@ -196,7 +204,7 @@ export function createNightFixture(pg: TestPostgres, ports: { old: number; new: 
     repo,
     oldRef: 'v-old',
     newRef: 'v-new',
-    releaseBranch: 'release/night',
+    releaseBranch: setup.releaseBranch ?? 'release/night',
     remote: 'origin',
     prepare: `ln -sfn "${NODE_MODULES}" node_modules`,
     build: 'node --check server.mjs && node --check migrate.mjs',
@@ -218,6 +226,7 @@ export function createNightFixture(pg: TestPostgres, ports: { old: number; new: 
     usageLimit: { waitMs: 1, maxWaits: 3 },
     retry: { baseMs: 1, maxTries: 2 },
     blockedRetries: setup.blockedRetries ?? 3,
+    ...setup.targetExtra,
   };
   if (setup.ghFailures !== undefined) writeJson(ghState, { prs: [], failures: setup.ghFailures });
   const targetPath = path.join(root, 'target.json');
@@ -233,7 +242,7 @@ export function createNightFixture(pg: TestPostgres, ports: { old: number; new: 
     tirionDir,
     oldSha: gitIn(repo, ['rev-parse', 'v-old']),
     newSha: gitIn(repo, ['rev-parse', 'v-new']),
-    releaseBranch: 'release/night',
+    releaseBranch: setup.releaseBranch ?? 'release/night',
   };
 }
 

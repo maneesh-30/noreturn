@@ -11,6 +11,7 @@ import { AttemptsExhaustedError, GateUnavailableError, RetryableError, WaitingFo
 import { growingWait, isTransientText } from './transient.ts';
 import { buildTirionTask, fixManagerInput, parseTaskText, type ReleaseContext } from './fix-manager.ts';
 import { branchExists, changedPaths, commitAll, git, gitSucceeds, isAncestor, remoteHead } from './git.ts';
+import { branchPrefixOf } from './target.ts';
 import { recordWorktree } from './worktrees.ts';
 import { slug } from './json.ts';
 import { pathViolations } from './paths.ts';
@@ -100,6 +101,11 @@ export class ReleaseRun {
     this.ctx.events.append({ job: this.job, event, result });
   }
 
+  /** Every branch this target's loop makes starts with this, so two targets on one repo never meet. */
+  private get prefix(): string {
+    return branchPrefixOf(this.ctx.target, this.ctx.name);
+  }
+
   private get worktree(): string {
     return stateSub(this.ctx, 'worktrees', `r${this.index}`);
   }
@@ -110,7 +116,7 @@ export class ReleaseRun {
     if (cp.previousSha === undefined) {
       cp = this.patch({
         previousSha: await git(target.repo, ['rev-parse', '--verify', `refs/heads/${target.releaseBranch}`]),
-        branch: `noreturn/r${this.index}-${slug(this.spec.id)}`,
+        branch: `${this.prefix}/r${this.index}-${slug(this.spec.id)}`,
       });
     }
     const { previousSha, branch } = cp;
@@ -276,9 +282,9 @@ export class ReleaseRun {
   private async gate(branch: string, sha: string, previousSha: string, baseSha: string): Promise<string | undefined> {
     const { target, prs, sonar } = this.ctx;
     // The pull request is opened against a branch that must exist on the remote. For a "new" release it is
-    // the merge commit, pushed as `noreturn/r<N>-base`, so SonarQube judges exactly what Tirion wrote.
+    // the merge commit, pushed as `<branchPrefix>/r<N>-base`, so SonarQube judges exactly what Tirion wrote.
     const isNew = this.spec.startFrom === 'new';
-    const base = isNew ? `noreturn/r${this.index}-base` : target.releaseBranch;
+    const base = isNew ? `${this.prefix}/r${this.index}-base` : target.releaseBranch;
     if (isNew) await this.pushBranch(base, baseSha);
     else if ((await remoteHead(target.repo, target.remote, base)) === undefined) await this.pushBranch(base, previousSha);
     await this.pushBranch(branch, sha);

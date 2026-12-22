@@ -65,11 +65,11 @@ describe('a path that ends in the real new version', () => {
     // The pull request for the "new" release is opened against the merge commit, not the release branch.
     const prs = pullRequests(fixture);
     const second = prs.find((pr) => pr.head.endsWith('-adopt-new-version'));
-    assert.equal(second?.base, 'noreturn/r2-base');
+    assert.equal(second?.base, 'noreturn/target/r2-base');
     assert.match(second?.body ?? '', /came in through a git merge/);
     assert.match(second?.body ?? '', /not judged by our SonarQube gate/);
     assert.equal(prs.find((pr) => pr.head.endsWith('-tolerate-archived'))?.base, fixture.releaseBranch);
-    const baseOnRemote = git(fixture.remote, ['rev-parse', 'refs/heads/noreturn/r2-base']);
+    const baseOnRemote = git(fixture.remote, ['rev-parse', 'refs/heads/noreturn/target/r2-base']);
     assert.ok(isAncestor(fixture, fixture.newSha, baseOnRemote), 'the base holds the new version');
     assert.notEqual(baseOnRemote, releaseHead(fixture));
 
@@ -164,5 +164,66 @@ describe('several targets in one night', () => {
     assert.equal(factsOf(stateDir, 'target').find((f) => f.key === 'release-1')?.status, 'merged');
     assert.equal(factsOf(stateDir, 'target-2').find((f) => f.key === 'release-1')?.status, 'merged');
     assert.ok(lines.some((l) => /Not started: 1\.0 GB free is below the 50 GB/.test(l)));
+  });
+});
+
+describe('two targets on one repo', () => {
+  const lastReleaseChanges = {
+    attempts: [goodFix],
+    byRelease: { 'tolerate-archived': [safeFixWithColumn], 'adopt-new-version': [noChange, adaptNewMigration] },
+  };
+  const remoteBranches = (fixture: { remote: string }): string[] =>
+    git(fixture.remote, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']).split('\n').filter((line) => line !== '');
+
+  it('both end in a "new" release and never touch each other\'s branches or pull requests', LONG, async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'noreturn-one-repo-'));
+    const stateDir = path.join(root, 'state');
+    const first = createNightFixture(lab.pg(), await newPorts(), lastReleaseChanges);
+    const second = createNightFixture(lab.pg(), await newPorts(), { ...lastReleaseChanges, sameRepoAs: first, releaseBranch: 'release/night-2' });
+    const { exitCode, lines } = await runManyInProcess([first, second], { stateDir, stateRoot: root });
+    assert.equal(exitCode, 0, lines.join('\n'));
+
+    for (const name of ['target', 'target-2']) {
+      const facts = factsOf(stateDir, name);
+      assert.equal(facts.find((f) => f.key === 'release-2')?.status, 'merged', name);
+      assert.equal(facts.find((f) => f.key === 'final')?.status, 'no-break-found', name);
+    }
+    assert.ok(isAncestor(first, first.newSha, git(first.repo, ['rev-parse', 'refs/heads/release/night'])));
+    assert.ok(isAncestor(first, first.newSha, git(first.repo, ['rev-parse', 'refs/heads/release/night-2'])));
+
+    // Every branch the loop made lives under its own target's prefix: none is the old shared `noreturn/r<N>-...`.
+    const made = remoteBranches(first).filter((name) => name.startsWith('noreturn/'));
+    assert.deepEqual(made.sort(), [
+      'noreturn/target-2/r1-tolerate-archived',
+      'noreturn/target-2/r2-adopt-new-version',
+      'noreturn/target-2/r2-base',
+      'noreturn/target/r1-tolerate-archived',
+      'noreturn/target/r2-adopt-new-version',
+      'noreturn/target/r2-base',
+    ]);
+
+    // Four pull requests, each opened for its own target's branch against its own target's base.
+    const prs = pullRequests(first);
+    assert.equal(prs.length, 4);
+    for (const [name, release] of [['target', 'release/night'], ['target-2', 'release/night-2']] as const) {
+      const mine = prs.filter((pr) => pr.head.startsWith(`noreturn/${name}/`));
+      assert.equal(mine.length, 2, name);
+      assert.equal(mine.find((pr) => pr.head.endsWith('-tolerate-archived'))?.base, release);
+      assert.equal(mine.find((pr) => pr.head.endsWith('-adopt-new-version'))?.base, `noreturn/${name}/r2-base`);
+    }
+  });
+
+  it('a second target with the same prefix on the same repo is a config error and never runs', LONG, async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'noreturn-same-prefix-'));
+    const stateDir = path.join(root, 'state');
+    const extra = { branchPrefix: 'noreturn/shared' };
+    const first = createNightFixture(lab.pg(), await newPorts(), { attempts: [goodFix], targetExtra: extra });
+    const second = createNightFixture(lab.pg(), await newPorts(), { attempts: [goodFix], sameRepoAs: first, releaseBranch: 'release/night-2', targetExtra: extra });
+    const { exitCode, lines } = await runManyInProcess([first, second], { stateDir, stateRoot: root });
+    assert.equal(exitCode, 2, lines.join('\n'));
+    assert.equal(factsOf(stateDir, 'target').find((f) => f.key === 'release-1')?.status, 'merged');
+    assert.ok(lines.some((line) => /Target "target-2" uses the branch prefix "noreturn\/shared"/.test(line)));
+    assert.throws(() => git(first.repo, ['rev-parse', '--verify', '--quiet', 'refs/heads/release/night-2']), 'the second target made no release branch');
+    assert.match(readFileSync(path.join(stateDir, 'report.md'), 'utf8'), /\| target-2 \| could-not-start/);
   });
 });

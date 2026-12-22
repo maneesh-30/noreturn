@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -9,12 +10,14 @@ import { EventLog } from '../src/night/events.ts';
 import { buildTirionTask } from '../src/night/fix-manager.ts';
 import { Heartbeat } from '../src/night/heartbeat.ts';
 import { extractJson, fencedBlock, slug } from '../src/night/json.ts';
-import { sqlProblem } from '../src/night/mapper.ts';
+import { mapperInput, sqlProblem, validateProposals } from '../src/night/mapper.ts';
+import { realFreeGb, spaceFolder } from '../src/night/disk.ts';
 import { normalizePath } from '../src/night/paths.ts';
 import { findTool } from '../src/night/plan-only.ts';
 import { parsePlan, plannerInput } from '../src/night/planner.ts';
-import { combineExitCodes, targetNames } from '../src/night/run.ts';
-import { parseTarget } from '../src/night/target.ts';
+import { combineExitCodes, runNight, targetNames } from '../src/night/run.ts';
+import { branchPrefixOf, claimBranchPrefix, parseTarget } from '../src/night/target.ts';
+import { newUniqueValue, placeholderNames } from '../src/runs/template.ts';
 import { cleanupWorktrees, recordedWorktrees, recordWorktree } from '../src/night/worktrees.ts';
 import { Redactor } from '../src/result/redact.ts';
 import { gitBinary } from '../src/util/git-binary.ts';
@@ -293,5 +296,187 @@ describe('the command line takes several targets and a plan-only switch', () => 
     const text = a.out.join('\n');
     assert.match(text, /Plan only: nothing is changed/);
     assert.equal(text.split('PROBLEM').length - 1 >= 2, true, 'each bad file is listed');
+  });
+});
+
+const sampleTemplate = (): Record<string, unknown> => {
+  const version = { folder: '.', start: 'node s.mjs', migrate: 'node m.mjs', healthPath: '/health', envFile: 'x.env' };
+  return {
+    old: { ...version, port: 4001 },
+    new: { ...version, port: 4002 },
+    database: { adminUrl: 'postgres://u:p@localhost:5432/postgres', name: 'noreturn_unit' },
+    seed: { command: 'node seed.mjs' },
+    actions: [{ name: 'list', method: 'GET', path: '/x', kind: 'read' }],
+    mustHold: [],
+  };
+};
+
+describe('{{unique}} for the Mapper', () => {
+  const signUp = { name: 'sign up', method: 'POST', path: '/signup', body: { email: '{{unique}}@example.test' }, kind: 'write' };
+
+  it('keeps a request that uses {{unique}} without the seed giving it', () => {
+    const result = validateProposals(sampleTemplate(), '/base', ['docId'], { actions: [signUp], mustHold: [] });
+    assert.deepEqual(result.rejected, []);
+    assert.equal(result.accepted.actions.length, 1);
+  });
+
+  it('still refuses an unknown name, and refuses {{unique}} in a check with a clear reason', () => {
+    const result = validateProposals(sampleTemplate(), '/base', [], {
+      actions: [{ ...signUp, name: 'other', path: '/x/{{nothing}}' }],
+      mustHold: [{ name: 'no request here', sql: "select count(*) = 0 from users where email = {{unique}}" }],
+    });
+    assert.equal(result.accepted.actions.length + result.accepted.mustHold.length, 0);
+    assert.match(result.rejected[0]?.reason ?? '', /\{\{nothing\}\}/);
+    assert.match(result.rejected[1]?.reason ?? '', /\{\{unique\}\}.*no request/);
+  });
+
+  it('tells the Mapper in its prompt and in its input', () => {
+    const prompt = readFileSync(path.resolve(import.meta.dirname, '../prompts/mapper.md'), 'utf8');
+    assert.match(prompt, /\{\{unique\}\}/);
+    assert.match(prompt, /has to be new each time/);
+    assert.match(prompt, /Never use `\{\{unique\}\}` in a must-hold check/);
+    assert.match(mapperInput({ actionNames: [], checkNames: [], seedKeys: [], stat: '', diff: '' }), /\{\{unique\}\} is a new value in every request/);
+  });
+
+  it('gives lower-case letters and digits, a new one each time', () => {
+    const seen = new Set<string>();
+    for (let i = 0; i < 200; i += 1) {
+      const value = newUniqueValue();
+      assert.match(value, /^[a-z0-9]{10}$/);
+      seen.add(value);
+    }
+    assert.equal(seen.size, 200);
+    assert.deepEqual(placeholderNames('{{unique}} and {{ unique }} and {{id}}'), ['unique', 'id']);
+  });
+});
+
+describe('Tirion is told to keep every command in the foreground', () => {
+  it('has the rule in the task text, with and without a failure to repeat', () => {
+    const spec = { id: 'r', title: 'T', goal: 'G', undo: 'U', startFrom: 'previous' as const };
+    for (const feedback of [undefined, 'EXACT FAILURE']) {
+      const task = buildTirionTask({ spec, managerText: 'x', allowedPaths: ['src/**'], feedback });
+      assert.match(task, /Run every command in the foreground and wait for it to finish\. Never start a background command\./);
+    }
+  });
+});
+
+describe('branch prefix, optional token and the disk to measure', () => {
+  it('reads branchPrefix and freeSpacePath, and defaults to the target name', () => {
+    const plain = parseTarget(minimalTarget(), '/base');
+    assert.equal(plain.branchPrefix, undefined);
+    assert.equal(branchPrefixOf(plain, 'web'), 'noreturn/web');
+    assert.equal(plain.freeSpacePath, undefined);
+    const set = parseTarget({ ...minimalTarget(), branchPrefix: 'nightly/web/', freeSpacePath: '/mnt/c/work' }, '/base');
+    assert.equal(set.branchPrefix, 'nightly/web');
+    assert.equal(branchPrefixOf(set, 'web'), 'nightly/web');
+    assert.equal(set.freeSpacePath, '/mnt/c/work');
+    assert.equal(parseTarget({ ...minimalTarget(), freeSpacePath: 'drive' }, '/base').freeSpacePath, path.resolve('/base', 'drive'));
+    for (const bad of ['', '/', 'a b', 'a..b', 'a//b', '-x', 5]) {
+      assert.throws(() => parseTarget({ ...minimalTarget(), branchPrefix: bad }, '/base'), /branchPrefix/, String(bad));
+    }
+  });
+
+  it('measures the disk of freeSpacePath when set, else the state folder', () => {
+    const plain = parseTarget(minimalTarget(), '/base');
+    assert.equal(spaceFolder(plain, '/state'), '/state');
+    assert.equal(spaceFolder({ ...plain, freeSpacePath: '/mnt/c' }, '/state'), '/mnt/c');
+    assert.ok(realFreeGb(tmp()) > 0);
+  });
+
+  it('two targets with the same prefix on one repo clash; other combinations do not', () => {
+    const claims = new Map<string, string>();
+    const one = parseTarget({ ...minimalTarget(), branchPrefix: 'noreturn/shared' }, '/base');
+    const same = parseTarget({ ...minimalTarget(), branchPrefix: 'noreturn/shared' }, '/base');
+    assert.equal(claimBranchPrefix(claims, one, 'a'), undefined);
+    assert.equal(claimBranchPrefix(claims, one, 'a'), undefined, 'the same target may claim again');
+    assert.match(claimBranchPrefix(claims, same, 'b') ?? '', /Target "b" uses the branch prefix "noreturn\/shared".*"a" already uses/);
+    // Default prefixes are per target name, so they never clash.
+    assert.equal(claimBranchPrefix(claims, parseTarget(minimalTarget(), '/base'), 'c'), undefined);
+    assert.equal(claimBranchPrefix(claims, parseTarget(minimalTarget(), '/base'), 'd'), undefined);
+    // Another repo may use the same prefix.
+    assert.equal(claimBranchPrefix(claims, parseTarget({ ...minimalTarget(), repo: 'other', branchPrefix: 'noreturn/shared' }, '/base'), 'e'), undefined);
+  });
+});
+
+describe('--plan-only', () => {
+  function gitRepo(): string {
+    const repo = tmp();
+    const git = (...args: string[]): void => {
+      execFileSync(gitBinary(), ['-c', 'user.name=t', '-c', 'user.email=t@localhost', '-c', 'commit.gpgsign=false', ...args], { cwd: repo });
+    };
+    git('init', '-q', '-b', 'main');
+    writeFileSync(path.join(repo, 'a.txt'), '1');
+    git('add', '-A');
+    git('commit', '-q', '-m', 'one');
+    git('tag', 'v1');
+    writeFileSync(path.join(repo, 'a.txt'), '2');
+    git('commit', '-q', '-am', 'two');
+    git('tag', 'v2');
+    return repo;
+  }
+
+  function targetFile(repo: string, extra: Record<string, unknown>): string {
+    const dir = tmp();
+    writeFileSync(path.join(dir, 'check.json'), '{}');
+    const file = path.join(dir, 'target.json');
+    writeFileSync(
+      file,
+      JSON.stringify({
+        repo,
+        oldRef: 'v1',
+        newRef: 'v2',
+        releaseBranch: 'release/x',
+        prepare: 'true',
+        build: 'true',
+        allowedPaths: ['src/**'],
+        check: { config: 'check.json' },
+        tirion: { command: process.execPath },
+        gh: { command: process.execPath, args: [path.resolve(import.meta.dirname, 'fixtures/night/fake-gh.mjs'), path.join(dir, 'gh.json')] },
+        provider: { kind: 'claude-cli', command: process.execPath },
+        sonar: { projectKey: 'k' },
+        publish: true,
+        ...extra,
+      }),
+    );
+    return file;
+  }
+
+  async function plan(files: string[]): Promise<{ code: number; text: string }> {
+    const lines: string[] = [];
+    const code = await runNight({ targetPaths: files, planOnly: true, log: (line) => lines.push(line) });
+    return { code, text: lines.join('\n') };
+  }
+
+  it('does not call a missing SONAR_TOKEN a problem', async () => {
+    const saved = process.env.SONAR_TOKEN;
+    delete process.env.SONAR_TOKEN;
+    try {
+      const { code, text } = await plan([targetFile(gitRepo(), {})]);
+      assert.match(text, /ok\s+SonarQube token: SONAR_TOKEN is not set; fine for a public project/);
+      assert.doesNotMatch(text, /PROBLEM.*SonarQube/);
+      assert.doesNotMatch(text, /PROBLEM.*SONAR_TOKEN/);
+      assert.equal(code, 0, text);
+      process.env.SONAR_TOKEN = 'x';
+      assert.match((await plan([targetFile(gitRepo(), {})])).text, /SONAR_TOKEN is set/);
+    } finally {
+      if (saved === undefined) delete process.env.SONAR_TOKEN;
+      else process.env.SONAR_TOKEN = saved;
+    }
+  });
+
+  it('measures freeSpacePath and shows the branch prefix', async () => {
+    const drive = tmp();
+    const { text } = await plan([targetFile(gitRepo(), { freeSpacePath: drive, minFreeGb: 1_000_000 })]);
+    assert.match(text, new RegExp(`PROBLEM\\s+free disk at ${drive.replaceAll('/', '\\/')}: [0-9.]+ GB \\(this target needs 1000000 GB\\)`));
+    assert.match(text, /branches: noreturn\/target\/r<N>-\.\.\./);
+  });
+
+  it('lists two targets with one prefix on one repo as a problem', async () => {
+    const repo = gitRepo();
+    const { code, text } = await plan([targetFile(repo, { branchPrefix: 'noreturn/shared' }), targetFile(repo, { branchPrefix: 'noreturn/shared' })]);
+    assert.equal(code, 2);
+    assert.match(text, /PROBLEM\s+Target "target-2" uses the branch prefix "noreturn\/shared"/);
+    const fine = await plan([targetFile(repo, {}), targetFile(repo, {})]);
+    assert.doesNotMatch(fine.text, /branch prefix/);
   });
 });

@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync, statfsSync } from 'node:fs';
+import { accessSync, constants, existsSync } from 'node:fs';
 import path from 'node:path';
 import { runCommand } from '../lab/process.ts';
 import type { ExitCode } from '../result/build.ts';
@@ -6,7 +6,9 @@ import { resolveInside } from '../util/safe-path.ts';
 import { describeError } from '../util/text.ts';
 import { gitBinary } from '../util/git-binary.ts';
 import { resolveCommit } from './git.ts';
-import { loadTarget, type Target } from './target.ts';
+import { realFreeGb, spaceFolder } from './disk.ts';
+import { branchPrefixOf, claimBranchPrefix, loadTarget, type Target } from './target.ts';
+import { targetNames } from './run.ts';
 import type { NightOptions } from './run.ts';
 
 interface Line {
@@ -31,13 +33,6 @@ export function findTool(command: string): string | undefined {
     if (isExecutable(file)) return file;
   }
   return undefined;
-}
-
-function freeGb(dir: string): number {
-  let at = path.resolve(dir);
-  while (!existsSync(at) && path.dirname(at) !== at) at = path.dirname(at);
-  const stats = statfsSync(at);
-  return (Number(stats.bavail) * Number(stats.bsize)) / 1024 ** 3;
 }
 
 function steps(target: Target): string[] {
@@ -87,17 +82,18 @@ async function targetLines(target: Target, stateDir: string | undefined): Promis
     const auth = await runCommand(target.gh.command, { args: [...target.gh.args, 'auth', 'status'], cwd: target.repo, env: process.env, timeoutMs: 30_000 });
     lines.push({ ok: !auth.timedOut && auth.code === 0, text: `gh sign-in: ${!auth.timedOut && auth.code === 0 ? 'signed in' : 'not signed in (gh auth status failed)'}` });
     if (target.sonar.kind === 'sonarcloud') {
+      // The token is optional: a public project can be read without it, so a missing one is not a problem.
       const set = (process.env[target.sonar.tokenEnv] ?? '') !== '';
-      lines.push({ ok: set, text: `SonarQube sign-in: ${target.sonar.tokenEnv} is ${set ? 'set' : 'NOT set'}` });
+      lines.push({ ok: true, text: `SonarQube token: ${target.sonar.tokenEnv} is ${set ? 'set' : 'not set; fine for a public project'}` });
     }
   } else {
     lines.push({ ok: true, text: 'gh and SonarQube: not needed while publish is off' });
   }
-  const free = freeGb(stateDir ?? process.cwd());
+  const free = realFreeGb(spaceFolder(target, stateDir ?? process.cwd()));
   const enough = target.minFreeGb === 0 || free >= target.minFreeGb;
   lines.push({
     ok: enough,
-    text: `free disk: ${free.toFixed(1)} GB${target.minFreeGb > 0 ? ` (this target needs ${target.minFreeGb} GB)` : ' (no minimum set)'}`,
+    text: `free disk${target.freeSpacePath === undefined ? '' : ` at ${target.freeSpacePath}`}: ${free.toFixed(1)} GB${target.minFreeGb > 0 ? ` (this target needs ${target.minFreeGb} GB)` : ' (no minimum set)'}`,
   });
   return lines;
 }
@@ -109,7 +105,10 @@ export async function planOnly(options: NightOptions): Promise<ExitCode> {
     const stateDir = options.stateDir === undefined ? undefined : resolveInside(options.stateRoot ?? process.cwd(), options.stateDir, '--state');
     if (options.targetPaths.length === 0) throw new Error('At least one --target is required.');
     options.log('Plan only: nothing is changed, started or pushed.');
-    for (const file of options.targetPaths) {
+    const names = targetNames(options.targetPaths);
+    const claims = new Map<string, string>();
+    for (const [index, file] of options.targetPaths.entries()) {
+      const name = names[index] ?? `target-${index + 1}`;
       options.log('');
       options.log(`Target file: ${file}`);
       let target: Target;
@@ -121,6 +120,12 @@ export async function planOnly(options: NightOptions): Promise<ExitCode> {
         continue;
       }
       options.log(`  repo ${target.repo}, ${target.oldRef} -> ${target.newRef}, release branch ${target.releaseBranch}`);
+      const clash = claimBranchPrefix(claims, target, name);
+      if (clash !== undefined) {
+        ok = false;
+        options.log(`  PROBLEM  ${clash}`);
+      }
+      options.log(`  branches: ${branchPrefixOf(target, name)}/r<N>-...`);
       options.log('  Steps:');
       for (const step of steps(target)) options.log(`    ${step}`);
       options.log('  Checks:');

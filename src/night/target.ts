@@ -64,12 +64,36 @@ export interface Target {
   cleanup: string;
   /** Below this much free disk a new target is not started. 0: no limit. */
   minFreeGb: number;
+  /** Every branch the loop makes starts with this. Undefined: `noreturn/<target name>`. */
+  branchPrefix?: string;
+  /** The folder whose free space `minFreeGb` measures. Undefined: the state folder. Needed under WSL, where the Linux disk is not the real one. */
+  freeSpacePath?: string;
+}
+
+/**
+ * Two targets on one repo may not share a branch prefix: they would meet in each other's branches
+ * and pull requests. Returns the problem, or undefined and records the claim. A name may claim again.
+ */
+export function claimBranchPrefix(claims: Map<string, string>, target: Target, name: string): string | undefined {
+  const prefix = branchPrefixOf(target, name);
+  const key = `${target.repo}\0${prefix}`;
+  const holder = claims.get(key);
+  if (holder !== undefined && holder !== name) {
+    return `Target "${name}" uses the branch prefix "${prefix}" on ${target.repo}, which target "${holder}" already uses. Give one of them another branchPrefix.`;
+  }
+  claims.set(key, name);
+  return undefined;
+}
+
+/** The prefix of every branch this target's loop makes. */
+export function branchPrefixOf(target: Target, name: string): string {
+  return target.branchPrefix ?? `noreturn/${name}`;
 }
 
 const TOP_KEYS = [
   'repo', 'oldRef', 'newRef', 'releaseBranch', 'remote', 'prepare', 'build', 'allowedPaths', 'check',
   'map', 'tirion', 'gh', 'provider', 'sonar', 'publish', 'maxAttempts', 'maxReleases', 'usageLimit',
-  'commandTimeoutMs', 'retry', 'blockedRetries', 'cleanup', 'minFreeGb',
+  'commandTimeoutMs', 'retry', 'blockedRetries', 'cleanup', 'minFreeGb', 'branchPrefix', 'freeSpacePath',
 ];
 const REF = /^[A-Za-z0-9_][A-Za-z0-9._/@^~-]*$/;
 const BRANCH = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
@@ -215,6 +239,15 @@ export function parseTarget(raw: unknown, baseDir: string): Target {
     cleanup: root.cleanup === undefined ? '' : str('cleanup'),
     minFreeGb: readInt(root, 'minFreeGb', 'target', issues, { min: 0, max: 1_000_000, fallback: 0 }) ?? 0,
   };
+  if (root.branchPrefix !== undefined) {
+    const prefix = trimEndChar(str('branchPrefix'), '/');
+    if (prefix === '' || !BRANCH.test(prefix) || prefix.includes('..') || prefix.includes('//')) {
+      issues.push('branchPrefix is not a plain branch name');
+    } else {
+      target.branchPrefix = prefix;
+    }
+  }
+  if (root.freeSpacePath !== undefined) target.freeSpacePath = path.resolve(baseDir, str('freeSpacePath'));
   if (issues.length > 0) throw new ConfigError(issues);
   return target;
 }

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statfsSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createWorkQueue, createWorkQueueSqliteEventStore, type ModelProvider } from '@future-agi/omega-core';
@@ -19,7 +19,8 @@ import { createProvider } from './providers.ts';
 import { createGhPullRequests, type PullRequests } from './pull-requests.ts';
 import { createSonarGate, type SonarGate } from './sonar.ts';
 import { Facts, JobStore } from './state.ts';
-import { loadTarget, type Target } from './target.ts';
+import { realFreeGb, spaceFolder } from './disk.ts';
+import { claimBranchPrefix, loadTarget, type Target } from './target.ts';
 import { cleanupWorktrees } from './worktrees.ts';
 
 export interface NightOptions {
@@ -48,13 +49,6 @@ export interface NightDeps {
 
 const LEASE_MS = 6 * 3_600_000;
 const RETRY_MS = 500;
-
-export function realFreeGb(dir: string): number {
-  let at = path.resolve(dir);
-  while (!existsSync(at) && path.dirname(at) !== at) at = path.dirname(at);
-  const stats = statfsSync(at);
-  return (Number(stats.bavail) * Number(stats.bsize)) / 1024 ** 3;
-}
 
 /** A folder name for each target file, the same on every run: its file name, made unique when two files share one. */
 export function targetNames(files: string[]): string[] {
@@ -87,6 +81,8 @@ interface Shared {
   options: NightOptions;
   deps: NightDeps;
   sleep: (ms: number) => Promise<void>;
+  /** Which target holds which branch prefix on which repo. */
+  claims: Map<string, string>;
 }
 
 /**
@@ -118,7 +114,7 @@ export async function runNight(options: NightOptions, deps: NightDeps = {}): Pro
     registry.install();
     heartbeat = new Heartbeat(events, deps.heartbeatMs ?? HEARTBEAT_MS);
     heartbeat.start();
-    const shared: Shared = { stateDir, events, redactor, heartbeat, options, deps, sleep: deps.sleep ?? realSleep };
+    const shared: Shared = { stateDir, events, redactor, heartbeat, options, deps, sleep: deps.sleep ?? realSleep, claims: new Map() };
 
     const outcomes: TargetOutcome[] = options.targetPaths.map((file, i) => ({
       name: names[i] ?? `target-${i + 1}`,
@@ -179,7 +175,13 @@ async function runTarget(shared: Shared, outcome: TargetOutcome, final: boolean)
     shared.options.log(detail);
     return { status: 'could-not-start', exitCode: 2, detail, retry: false };
   }
-  const free = target.minFreeGb > 0 ? (deps.freeGb ?? realFreeGb)(stateDir) : Number.POSITIVE_INFINITY;
+  const clash = claimBranchPrefix(shared.claims, target, outcome.name);
+  if (clash !== undefined) {
+    scoped.append({ job: 'target', event: 'target-could-not-start', result: { detail: clash } });
+    shared.options.log(clash);
+    return { status: 'could-not-start', exitCode: 2, detail: clash, retry: false };
+  }
+  const free = target.minFreeGb > 0 ? (deps.freeGb ?? realFreeGb)(spaceFolder(target, stateDir)) : Number.POSITIVE_INFINITY;
   if (free < target.minFreeGb) {
     const detail = `Not started: ${free.toFixed(1)} GB free is below the ${target.minFreeGb} GB this target needs (minFreeGb).`;
     scoped.append({ job: 'target', event: 'target-not-started-low-disk', result: { freeGb: free, minFreeGb: target.minFreeGb, final } });
