@@ -1,0 +1,25 @@
+// A stand-in for `gh`. It keeps pull requests in a JSON file and never touches the network.
+// Usage: node fake-gh.mjs <state-file> pr list --head X ... | pr create --head X --base Y --title T --body B
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+
+const [stateFile, ...rest] = process.argv.slice(2);
+const state = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : { prs: [] };
+const option = (name) => {
+  const index = rest.indexOf(name);
+  return index >= 0 ? rest[index + 1] : undefined;
+};
+
+if (rest[0] === 'pr' && rest[1] === 'list') {
+  const head = option('--head');
+  const found = state.prs.filter((pr) => pr.head === head).map((pr) => ({ number: pr.number, url: pr.url }));
+  console.log(JSON.stringify(found));
+} else if (rest[0] === 'pr' && rest[1] === 'create') {
+  const number = state.prs.length + 1;
+  const url = `https://example.invalid/pull/${number}`;
+  state.prs.push({ number, url, head: option('--head'), base: option('--base'), title: option('--title') });
+  writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  console.log(url);
+} else {
+  console.error(`fake gh does not know: ${rest.join(' ')}`);
+  process.exit(1);
+}

@@ -1,0 +1,10 @@
+{
+  "releases": [
+    {
+      "id": "tolerate-archived",
+      "title": "Tolerate the archived status",
+      "goal": "Listing documents must keep working when a document has a status this version does not know.",
+      "undo": "The release before it keeps working with the same data."
+    }
+  ]
+}
