@@ -137,7 +137,7 @@ describe('Mapper proposals', () => {
 });
 
 describe('Planner output', () => {
-  const release = { id: 'one', title: 'T', goal: 'G', undo: 'U' };
+  const release = { id: 'one', title: 'T', goal: 'G', undo: 'U', startFrom: 'new' as const };
   it('accepts a checked list', () => {
     assert.deepEqual(parsePlan(JSON.stringify({ releases: [release] }), 3), [release]);
   });
@@ -153,7 +153,7 @@ describe('Planner output', () => {
 });
 
 describe('Fix Manager and Reporter text', () => {
-  const spec = { id: 'r', title: 'Title', goal: 'Goal', undo: 'Undo it' };
+  const spec = { id: 'r', title: 'Title', goal: 'Goal', undo: 'Undo it', startFrom: 'previous' as const };
   it('falls back to the release goal and always appends the fixed rules and the exact failure', () => {
     assert.equal(parseTaskText('{"task":" do it "}', spec), 'do it');
     assert.equal(parseTaskText('garbage', spec), 'Title: Goal');

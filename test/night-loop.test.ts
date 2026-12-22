@@ -9,6 +9,7 @@ import {
   createNightFixture,
   git,
   goodFix,
+  isAncestor,
   newPorts,
   pullRequests,
   readEvents,
@@ -40,19 +41,25 @@ describe('the night loop, on the fixture apps', () => {
     assert.equal(status('baseline'), 'will-break', 'the real old to new release breaks');
     assert.equal(status('plan'), 'planned');
     assert.equal(status('release-1'), 'merged');
+    assert.equal(status('release-2'), 'merged', 'the last release starts from the real new version');
     assert.equal(status('final'), 'no-break-found');
+    assert.match(facts.find((f) => f.key === 'release-2')?.detail ?? '', /came in through a git merge .* not judged by our SonarQube gate/);
+    assert.match(facts.find((f) => f.key === 'final')?.detail ?? '', /new version [0-9a-f]{10} is part of release\/night; files that differ from it \(0\): none/);
+    assert.ok(!(facts.find((f) => f.key === 'final')?.detail ?? '').includes('last release -> real new version'));
 
     // The judge is plain code: the baseline verdict came from a check run, never from a model.
-    const baseline = JSON.parse(readFileSync(path.join(fixture.stateDir, 'checks/baseline/result.json'), 'utf8')) as { answer: string };
+    const baseline = JSON.parse(readFileSync(path.join(fixture.targetState, 'checks/baseline/result.json'), 'utf8')) as { answer: string };
     assert.equal(baseline.answer, 'will-break');
 
-    assert.equal(commitsAhead(fixture), 1, 'exactly one release was merged');
+    // The safe release's commit, the new version's own commit and the merge commit that brings it in.
+    assert.equal(commitsAhead(fixture), 3, 'one fix, plus the new version through a merge');
+    assert.ok(isAncestor(fixture, fixture.newSha, releaseHead(fixture)), 'the new version is part of the release branch');
     assert.notEqual(releaseHead(fixture), fixture.oldSha);
     assert.equal(git(fixture.remote, ['rev-parse', `refs/heads/${fixture.releaseBranch}`]), releaseHead(fixture), 'the release branch was pushed');
-    assert.equal(pullRequests(fixture).length, 1);
+    assert.equal(pullRequests(fixture).length, 1, 'Tirion changed nothing after the merge, so only the safe release has a pull request');
 
     const prompts = tirionPrompts(fixture);
-    assert.equal(prompts.length, 1);
+    assert.equal(prompts.length, 2, 'one call per release');
     assert.match(prompts[0]?.prompt ?? '', /Never change tests, CI settings, Sonar settings/);
     const tirionArgs = readFileSync(path.join(fixture.tirionDir, 'prompts.jsonl'), 'utf8');
     for (const flag of ['--timeout', '--format', 'result-json', '--prompt-permission-mode', 'fail-on-ask']) assert.ok(tirionArgs.includes(flag), flag);
@@ -78,14 +85,15 @@ describe('the night loop, on the fixture apps', () => {
     const { exitCode, lines } = await runInProcess(fixture);
     assert.equal(exitCode, 0, lines.join('\n'));
     const prompts = tirionPrompts(fixture);
-    assert.equal(prompts.length, 2);
+    assert.equal(prompts.length, 3, 'two attempts for the first release, one for the last');
     assert.doesNotMatch(prompts[0]?.prompt ?? '', /did not say no-break-found/);
     assert.match(prompts[1]?.prompt ?? '', /The last attempt failed\. The exact failure was:/);
     assert.match(prompts[1]?.prompt ?? '', /noreturn check between the previous release and this one did not say no-break-found/);
     assert.equal(readFacts(fixture).find((f) => f.key === 'release-1')?.status, 'merged');
-    assert.equal(commitsAhead(fixture), 1, 'only the passing state is merged, as one release');
+    assert.equal(commitsAhead(fixture), 3, 'only the passing state is merged: one fix, and the new version through a merge');
     // The bad migration never reached the release branch.
-    assert.ok(!git(fixture.repo, ['show', `${fixture.releaseBranch}:migrate.mjs`]).includes('owner'));
+    // (The real new version's own migration has an `owner` branch, so the bad fix is recognised by its own marker.)
+    assert.equal(git(fixture.repo, ['log', '--format=%H', '-S', 'bad schema applied', fixture.releaseBranch]), '', 'no commit on the release branch holds the bad migration');
   });
 
   it('with publishing off it stops at waiting for SonarQube and merges nothing', LONG, async () => {

@@ -71,10 +71,10 @@ describe('the night loop survives kill -9', () => {
       assert.equal(count('map', 'agent-call'), 1, 'the Mapper was not asked again');
 
       // The merge and the pull request happened exactly once.
-      assert.equal(commitsAhead(fixture), 1);
+      assert.equal(commitsAhead(fixture), 3);
       assert.equal(pullRequests(fixture).length, 1);
       assert.equal(count('release-1', 'merged'), 1);
-      assert.equal(tirionPrompts(fixture).length, 2, 'one killed attempt and one that finished');
+      assert.equal(tirionPrompts(fixture).length, 3, 'one killed attempt, one that finished, and one for the last release');
       assert.equal(readFacts(fixture).find((f) => f.key === 'release-1')?.status, 'merged');
       assert.equal(readFacts(fixture).find((f) => f.key === 'final')?.status, 'no-break-found');
       assert.ok(existsSync(path.join(fixture.stateDir, 'report.md')));
@@ -82,9 +82,9 @@ describe('the night loop survives kill -9', () => {
       // Running a finished night again changes nothing.
       const third = await runChild(fixture);
       assert.equal(third.code, 0);
-      assert.equal(commitsAhead(fixture), 1);
+      assert.equal(commitsAhead(fixture), 3);
       assert.equal(pullRequests(fixture).length, 1);
-      assert.equal(tirionPrompts(fixture).length, 2);
+      assert.equal(tirionPrompts(fixture).length, 3);
     } finally {
       if (hungPid > 0 && alive(hungPid)) process.kill(hungPid, 'SIGKILL');
     }

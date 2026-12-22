@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { gitBinary } from '../../src/util/git-binary.ts';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -36,8 +37,24 @@ export const repairedFix: TirionAttempt = {
   ops: [{ copy: { from: path.join(FIXTURES, 'old-app', 'migrate.mjs'), to: 'migrate.mjs' } }, ...(goodFix.ops ?? [])],
 };
 
+/** Tirion changes nothing: the real new version already works with the release before it. */
+export const noChange: TirionAttempt = { ops: [] };
+
+/** A safe release: tolerate the new status, and add the column the new version will add (so the new migration clashes). */
+export const safeFixWithColumn: TirionAttempt = {
+  ops: [...(goodFix.ops ?? []), { copy: { from: path.join(NIGHT, 'safe-migrate.mjs'), to: 'migrate.mjs' } }],
+};
+
+/** What the last release does about that clash: the new migration may run when the column is already there. */
+export const adaptNewMigration: TirionAttempt = {
+  ops: [{ replace: { path: 'migrate.mjs', search: 'add column note text', replace: 'add column if not exists note text' } }],
+};
+
 export interface NightSetup {
+  /** The attempts of every release that has no entry in `byRelease`. */
   attempts: TirionAttempt[];
+  /** Attempts of one release, by its id. The default plan's last release changes nothing. */
+  byRelease?: Record<string, TirionAttempt[]>;
   sonar?: { statuses: string[]; issues?: unknown[] };
   publish?: boolean;
   maxAttempts?: number;
@@ -55,6 +72,8 @@ export interface NightFixture {
   remote: string;
   targetPath: string;
   stateDir: string;
+  /** The target's own folder under the state folder: its facts, checks and queue. */
+  targetState: string;
   ghState: string;
   tirionDir: string;
   oldSha: string;
@@ -63,7 +82,7 @@ export interface NightFixture {
 }
 
 const gitIn = (cwd: string, args: string[]): string =>
-  execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@localhost', '-c', 'commit.gpgsign=false', ...args], {
+  execFileSync(gitBinary(), ['-c', 'user.name=test', '-c', 'user.email=test@localhost', '-c', 'commit.gpgsign=false', ...args], {
     cwd,
     encoding: 'utf8',
   }).trim();
@@ -99,13 +118,22 @@ const MAPPER_REPLY = {
   ],
 };
 
-const PLAN_REPLY = {
+/** A safe release that tolerates the new status, then the release that starts from the real new version. */
+export const PLAN_REPLY = {
   releases: [
     {
       id: 'tolerate-archived',
       title: 'Tolerate the archived status',
       goal: 'Listing documents must keep working when a document has a status this version does not know.',
       undo: 'The release before it keeps working with the same data.',
+      startFrom: 'previous',
+    },
+    {
+      id: 'adopt-new-version',
+      title: 'Adopt the new version',
+      goal: 'The real new version works together with the release before it.',
+      undo: 'The release before it keeps working with the same data.',
+      startFrom: 'new',
     },
   ],
 };
@@ -162,7 +190,7 @@ export function createNightFixture(pg: TestPostgres, ports: { old: number; new: 
     'fix-manager': [{ task: 'Make the list endpoint tolerate unknown statuses.' }],
     reporter: ['Release one was handled. See the facts below for what was tested.'],
   });
-  writeJson(path.join(root, 'tirion.json'), { attempts: setup.attempts });
+  writeJson(path.join(root, 'tirion.json'), { attempts: setup.attempts, byRelease: setup.byRelease ?? { 'adopt-new-version': [noChange] } });
   writeJson(path.join(root, 'sonar.json'), setup.sonar ?? { statuses: ['OK'] });
   const target = {
     repo,
@@ -200,6 +228,7 @@ export function createNightFixture(pg: TestPostgres, ports: { old: number; new: 
     remote,
     targetPath,
     stateDir: path.join(root, 'state'),
+    targetState: path.join(root, 'state', 'targets', 'target'),
     ghState,
     tirionDir,
     oldSha: gitIn(repo, ['rev-parse', 'v-old']),
@@ -219,11 +248,25 @@ export async function runInProcess(fixture: NightFixture, deps: NightDeps = {}):
   const lines: string[] = [];
   const exitCode = await runNight(
     {
-      targetPath: fixture.targetPath,
+      targetPaths: [fixture.targetPath],
       stateDir: fixture.stateDir,
       stateRoot: fixture.root,
       log: (line) => lines.push(line),
     },
+    deps,
+  );
+  return { exitCode, lines };
+}
+
+/** Several fixtures, one after the other, as one night: targets in the order given. */
+export async function runManyInProcess(
+  fixtures: NightFixture[],
+  options: { stateDir: string; stateRoot: string },
+  deps: NightDeps = {},
+): Promise<{ exitCode: number; lines: string[] }> {
+  const lines: string[] = [];
+  const exitCode = await runNight(
+    { targetPaths: fixtures.map((fixture) => fixture.targetPath), stateDir: options.stateDir, stateRoot: options.stateRoot, log: (line) => lines.push(line) },
     deps,
   );
   return { exitCode, lines };
@@ -239,7 +282,7 @@ export function readEvents(fixture: NightFixture): { job: string; agent: string 
 }
 
 export function readFacts(fixture: NightFixture): { key: string; status: string; detail: string }[] {
-  return JSON.parse(readFileSync(path.join(fixture.stateDir, 'facts.json'), 'utf8')) as { key: string; status: string; detail: string }[];
+  return JSON.parse(readFileSync(path.join(fixture.targetState, 'facts.json'), 'utf8')) as { key: string; status: string; detail: string }[];
 }
 
 export function tirionPrompts(fixture: NightFixture): { attempt: number; prompt: string }[] {
@@ -251,13 +294,29 @@ export function tirionPrompts(fixture: NightFixture): { attempt: number; prompt:
     .map((line) => JSON.parse(line) as { attempt: number; prompt: string });
 }
 
-export function pullRequests(fixture: NightFixture): { number: number; head: string }[] {
+export interface FakePullRequest {
+  number: number;
+  head: string;
+  base: string;
+  body: string;
+}
+
+export function pullRequests(fixture: NightFixture): FakePullRequest[] {
   if (!existsSync(fixture.ghState)) return [];
-  return (JSON.parse(readFileSync(fixture.ghState, 'utf8')) as { prs: { number: number; head: string }[] }).prs;
+  return (JSON.parse(readFileSync(fixture.ghState, 'utf8')) as { prs: FakePullRequest[] }).prs;
 }
 
 export function releaseHead(fixture: NightFixture): string {
   return gitIn(fixture.repo, ['rev-parse', `refs/heads/${fixture.releaseBranch}`]);
+}
+
+export function isAncestor(fixture: NightFixture, ancestor: string, descendant: string): boolean {
+  try {
+    gitIn(fixture.repo, ['merge-base', '--is-ancestor', ancestor, descendant]);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function commitsAhead(fixture: NightFixture): number {

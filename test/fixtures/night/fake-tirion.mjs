@@ -1,5 +1,5 @@
 // A stand-in for `tirion --prompt ...`. It never calls a model: it applies the edits a test script lists.
-// FAKE_TIRION_SCRIPT: { "attempts": [ { "ops": [...], "killParent": false } ] }, the last entry repeats.
+// FAKE_TIRION_SCRIPT: { "attempts": [ { "ops": [...], "killParent": false } ], "byRelease": { "<id>": [ ... ] } }, the last entry repeats.
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -9,11 +9,16 @@ const prompt = at >= 0 ? args[at + 1] : '';
 const dir = process.env.FAKE_TIRION_DIR;
 const script = JSON.parse(readFileSync(process.env.FAKE_TIRION_SCRIPT, 'utf8'));
 mkdirSync(dir, { recursive: true });
-const counterFile = path.join(dir, 'count');
+// A release listed in `byRelease` has its own list of attempts and its own counter; any other release
+// walks `attempts`. The id is read from the first line of the task: Release "Title" (id).
+const releaseId = /^Release ".*" \(([a-z0-9-]+)\)\./.exec(prompt)?.[1];
+const own = releaseId === undefined ? undefined : script.byRelease?.[releaseId];
+const counterFile = path.join(dir, own === undefined ? 'count' : `count-${releaseId}`);
 const count = existsSync(counterFile) ? Number(readFileSync(counterFile, 'utf8')) : 0;
 writeFileSync(counterFile, String(count + 1));
-appendFileSync(path.join(dir, 'prompts.jsonl'), `${JSON.stringify({ attempt: count + 1, cwd: process.cwd(), args, prompt })}\n`);
-const entry = script.attempts[Math.min(count, script.attempts.length - 1)];
+appendFileSync(path.join(dir, 'prompts.jsonl'), `${JSON.stringify({ attempt: count + 1, release: releaseId, cwd: process.cwd(), args, prompt })}\n`);
+const list = own ?? script.attempts;
+const entry = list[Math.min(count, list.length - 1)];
 
 if (entry.transient) {
   // The connection dropped before Tirion did any work.

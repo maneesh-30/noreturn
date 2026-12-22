@@ -4,7 +4,15 @@
       "id": "tolerate-archived",
       "title": "Tolerate the archived status",
       "goal": "Listing documents must keep working when a document has a status this version does not know.",
-      "undo": "The release before it keeps working with the same data."
+      "undo": "The release before it keeps working with the same data.",
+      "startFrom": "previous"
+    },
+    {
+      "id": "adopt-new-version",
+      "title": "Adopt the new version",
+      "goal": "The real new version works together with the release before it.",
+      "undo": "The release before it keeps working with the same data.",
+      "startFrom": "new"
     }
   ]
 }

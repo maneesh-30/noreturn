@@ -16,14 +16,16 @@ const option = (name) => {
   return index >= 0 ? rest[index + 1] : undefined;
 };
 
-if (rest[0] === 'pr' && rest[1] === 'list') {
+if (rest[0] === 'auth' && rest[1] === 'status') {
+  console.log('Logged in to github.com as the fake user');
+} else if (rest[0] === 'pr' && rest[1] === 'list') {
   const head = option('--head');
   const found = state.prs.filter((pr) => pr.head === head).map((pr) => ({ number: pr.number, url: pr.url }));
   console.log(JSON.stringify(found));
 } else if (rest[0] === 'pr' && rest[1] === 'create') {
   const number = state.prs.length + 1;
   const url = `https://example.invalid/pull/${number}`;
-  state.prs.push({ number, url, head: option('--head'), base: option('--base'), title: option('--title') });
+  state.prs.push({ number, url, head: option('--head'), base: option('--base'), title: option('--title'), body: option('--body') });
   writeFileSync(stateFile, JSON.stringify(state, null, 2));
   console.log(url);
 } else {

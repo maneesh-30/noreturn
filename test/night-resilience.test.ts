@@ -33,13 +33,13 @@ describe('the night loop waits out lost connections', () => {
     });
     const { exitCode, lines } = await runInProcess(fixture);
     assert.equal(exitCode, 0, lines.join('\n'));
-    assert.equal(tirionPrompts(fixture).length, 3, 'Tirion ran three times');
+    assert.equal(tirionPrompts(fixture).length, 4, 'Tirion ran three times for the first release and once for the last');
     const release = readFacts(fixture).find((f) => f.key === 'release-1');
     assert.equal(release?.status, 'merged');
     assert.match(release?.detail ?? '', /after 1 attempt\(s\)/);
     const waits = readEvents(fixture).filter((e) => e.event === 'tirion-interrupted').map((e) => (e.result as { waitMs: number }).waitMs);
     assert.deepEqual(waits, [1, 2], 'the wait grows');
-    assert.equal(commitsAhead(fixture), 1);
+    assert.equal(commitsAhead(fixture), 3);
   });
 
   it('Tirion failing for its own reasons still uses its attempts', LONG, async () => {
@@ -61,14 +61,15 @@ describe('the night loop waits out lost connections', () => {
     const events = readEvents(fixture);
     assert.ok(events.some((e) => e.event === 'release-will-retry'), 'the block was not left as final');
     assert.equal(readFacts(fixture).find((f) => f.key === 'release-1')?.status, 'merged');
-    assert.equal(commitsAhead(fixture), 1);
+    assert.equal(commitsAhead(fixture), 3);
     assert.equal(pullRequests(fixture).length, 1);
-    assert.equal(tirionPrompts(fixture).length, 1, 'the fix was not made again');
-    assert.equal(events.filter((e) => e.event === 'merged').length, 1);
+    assert.equal(tirionPrompts(fixture).length, 2, 'the fix was not made again');
+    assert.equal(events.filter((e) => e.event === 'merged' && e.job === 'release-1').length, 1);
   });
 
   it('a release still blocked at the end of a run is tried again after a restart', LONG, async () => {
-    const fixture = createNightFixture(lab.pg(), await newPorts(), { attempts: [goodFix], ghFailures: 2, blockedRetries: 0 });
+    const fixture = createNightFixture(lab.pg(), await newPorts(), { attempts: [goodFix], ghFailures: 4, blockedRetries: 0 });
+    // Four failures: the release is blocked, and it is blocked again when the target is tried again at the end of the run.
     const first = await runInProcess(fixture);
     assert.equal(first.exitCode, 1, first.lines.join('\n'));
     const blocked = readFacts(fixture).find((f) => f.key === 'release-1');
@@ -78,18 +79,19 @@ describe('the night loop waits out lost connections', () => {
 
     const second = await runInProcess(fixture);
     assert.equal(second.exitCode, 0, second.lines.join('\n'));
-    assert.ok(readEvents(fixture).some((e) => e.event === 'blocked-release-resumed'));
+    const resumedAfterSecond = readEvents(fixture).filter((e) => e.event === 'blocked-release-resumed').length;
+    assert.equal(resumedAfterSecond, 2, 'tried again once at the end of the first run, and once after the restart');
     assert.equal(readFacts(fixture).find((f) => f.key === 'release-1')?.status, 'merged');
     assert.equal(readFacts(fixture).find((f) => f.key === 'final')?.status, 'no-break-found');
-    assert.equal(commitsAhead(fixture), 1);
+    assert.equal(commitsAhead(fixture), 3);
     assert.equal(pullRequests(fixture).length, 1);
-    assert.equal(tirionPrompts(fixture).length, 1);
+    assert.equal(tirionPrompts(fixture).length, 2);
 
     // Nothing is blocked any more, so a third run changes nothing.
     const third = await runInProcess(fixture);
     assert.equal(third.exitCode, 0);
-    assert.ok(readEvents(fixture).filter((e) => e.event === 'blocked-release-resumed').length === 1);
-    assert.equal(commitsAhead(fixture), 1);
+    assert.equal(readEvents(fixture).filter((e) => e.event === 'blocked-release-resumed').length, resumedAfterSecond);
+    assert.equal(commitsAhead(fixture), 3);
   });
 
   it('a release that is blocked for another reason is not retried', LONG, async () => {

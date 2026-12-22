@@ -129,7 +129,7 @@ describe('--out and --state stay inside the current folder', () => {
     const lines: string[] = [];
     const outside = path.join(tmp(), 'state');
     for (const state of ['../state', outside]) {
-      const code = await runNight({ targetPath: path.join(root, 'target.json'), stateDir: state, stateRoot: root, log: (l) => lines.push(l) });
+      const code = await runNight({ targetPaths: [path.join(root, 'target.json')], stateDir: state, stateRoot: root, log: (l) => lines.push(l) });
       assert.equal(code, 2);
     }
     assert.match(lines.join('\n'), /--state "\.\.\/state" is outside the current folder/);
