@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describeError, shortText, sleep } from '../util/text.ts';
 import { isRecord } from './json.ts';
+import { growingWait } from './transient.ts';
 import type { FakeSonarSettings, SonarCloudSettings, SonarSettings } from './target.ts';
 
 export type GateStatus = 'OK' | 'WARN' | 'ERROR' | 'NONE' | 'TIMEOUT' | 'FETCH_ERROR';
@@ -24,6 +25,8 @@ export interface SonarIssue {
 export interface PullRequestRef {
   pullRequest: number;
   branch: string;
+  /** The commit we pushed. The gate is used only once SonarQube has analysed exactly this commit. */
+  sha: string;
 }
 
 /** Reads only. Nothing here changes the gate, its exclusions or an issue. */
@@ -45,6 +48,8 @@ export interface SonarCloudOptions {
   token?: string;
 }
 
+const ISSUE_TRIES = 3;
+
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
 
 export function createSonarCloudGate(settings: SonarCloudSettings, options: SonarCloudOptions = {}): SonarGate {
@@ -59,32 +64,66 @@ export function createSonarCloudGate(settings: SonarCloudSettings, options: Sona
     return fetchFn(`${settings.baseUrl}${pathAndQuery}`, { headers, signal: AbortSignal.timeout(30_000) });
   }
 
+  type Step = { done: GateResult } | { done?: undefined; failed: boolean; note: string };
+
+  /** One look at SonarQube. A failed request is waited out; only a clear answer for our commit ends it. */
+  async function gateStep(pr: PullRequestRef): Promise<Step> {
+    const unreadable = (error: unknown): Step => ({ failed: true, note: `SonarQube could not be read: ${describeError(error)}` });
+    const httpProblem = (status: number): Step =>
+      status === 429 || status >= 500
+        ? { failed: true, note: `SonarQube answered HTTP ${status}` }
+        : { done: { status: 'FETCH_ERROR', passed: false, detail: `SonarQube answered HTTP ${status}` } };
+    // 1. Which commit has SonarQube analysed for this pull request? An older attempt's result is never used.
+    let analysed: string | undefined;
+    try {
+      const response = await get(`/api/project_pull_requests/list?${new URLSearchParams({ project: settings.projectKey }).toString()}`);
+      if (!response.ok) return httpProblem(response.status);
+      const body = await response.json();
+      const list: unknown = isRecord(body) ? body.pullRequests : undefined;
+      const entry = Array.isArray(list) ? (list as unknown[]).find((item) => isRecord(item) && text(item.key) === String(pr.pullRequest)) : undefined;
+      const commit: unknown = isRecord(entry) ? entry.commit : undefined;
+      analysed = isRecord(commit) ? text(commit.sha) : undefined;
+    } catch (error) {
+      return unreadable(error);
+    }
+    if (analysed === undefined || analysed.toLowerCase() !== pr.sha.toLowerCase()) {
+      const seen = analysed === undefined || analysed === '' ? 'no analysis yet' : `still showing commit ${analysed.slice(0, 10)}`;
+      return { failed: false, note: `waiting for the analysis of ${pr.sha.slice(0, 10)}: ${seen}` };
+    }
+    // 2. The gate of that analysis.
+    let status: string;
+    try {
+      const query = new URLSearchParams({ projectKey: settings.projectKey, pullRequest: String(pr.pullRequest) });
+      const response = await get(`/api/qualitygates/project_status?${query.toString()}`);
+      if (!response.ok) return httpProblem(response.status);
+      const body = await response.json();
+      const project = isRecord(body) && isRecord(body.projectStatus) ? body.projectStatus : {};
+      status = typeof project.status === 'string' ? project.status : 'NONE';
+    } catch (error) {
+      return unreadable(error);
+    }
+    if (status === 'OK') return { done: { status: 'OK', passed: true, detail: `The quality gate is OK for commit ${pr.sha.slice(0, 10)}.` } };
+    if (status === 'ERROR' || status === 'WARN') {
+      return { done: { status, passed: false, detail: `The quality gate is ${status}.` } };
+    }
+    return { failed: false, note: `the gate status is ${status}` };
+  }
+
   return {
     async gate(pr) {
-      const query = new URLSearchParams({ projectKey: settings.projectKey, pullRequest: String(pr.pullRequest) });
       const deadline = now() + settings.timeoutMs;
+      let failures = 0;
       for (;;) {
-        let status: string;
-        try {
-          const response = await get(`/api/qualitygates/project_status?${query.toString()}`);
-          if (!response.ok) {
-            return { status: 'FETCH_ERROR', passed: false, detail: `SonarQube answered HTTP ${response.status}` };
-          }
-          const body = await response.json();
-          const project = isRecord(body) && isRecord(body.projectStatus) ? body.projectStatus : {};
-          status = typeof project.status === 'string' ? project.status : 'NONE';
-        } catch (error) {
-          return { status: 'FETCH_ERROR', passed: false, detail: `SonarQube could not be read: ${describeError(error)}` };
+        const step = await gateStep(pr);
+        if (step.done !== undefined) return step.done;
+        failures = step.failed ? failures + 1 : 0;
+        const wait = step.failed ? growingWait(settings.pollIntervalMs, failures - 1) : settings.pollIntervalMs;
+        if (now() + wait >= deadline) {
+          return step.failed
+            ? { status: 'FETCH_ERROR', passed: false, detail: step.note }
+            : { status: 'TIMEOUT', passed: false, detail: `SonarQube had no result for commit ${pr.sha.slice(0, 10)} before the timeout: ${step.note}` };
         }
-        if (status === 'OK') return { status: 'OK', passed: true, detail: 'The quality gate is OK.' };
-        if (status === 'ERROR' || status === 'WARN') {
-          return { status, passed: false, detail: `The quality gate is ${status}.` };
-        }
-        // NONE: the analysis is not there yet. Keep asking until the deadline; never treat it as a pass.
-        if (now() + settings.pollIntervalMs >= deadline) {
-          return { status: 'TIMEOUT', passed: false, detail: 'SonarQube had no gate result before the timeout (status NONE).' };
-        }
-        await sleepFn(settings.pollIntervalMs);
+        await sleepFn(wait);
       }
     },
     async openIssues(pr) {
@@ -94,23 +133,30 @@ export function createSonarCloudGate(settings: SonarCloudSettings, options: Sona
         resolved: 'false',
         ps: '30',
       });
-      try {
-        const response = await get(`/api/issues/search?${query.toString()}`);
-        if (!response.ok) return [];
-        const body = await response.json();
-        const list: unknown = isRecord(body) ? body.issues : undefined;
-        if (!Array.isArray(list)) return [];
-        return list.filter(isRecord).map((issue) => ({
-          key: text(issue.key),
-          rule: text(issue.rule),
-          severity: text(issue.severity),
-          component: text(issue.component),
-          ...(typeof issue.line === 'number' ? { line: issue.line } : {}),
-          message: shortText(text(issue.message), 300),
-        }));
-      } catch {
-        return [];
+      // A single failed request is tried again, with a growing wait, before giving up on the issues.
+      for (let tries = 0; tries < ISSUE_TRIES; tries += 1) {
+        try {
+          const response = await get(`/api/issues/search?${query.toString()}`);
+          if (!response.ok) {
+            if (response.status === 429 || response.status >= 500) throw new Error(`HTTP ${response.status}`);
+            return [];
+          }
+          const body = await response.json();
+          const list: unknown = isRecord(body) ? body.issues : undefined;
+          if (!Array.isArray(list)) return [];
+          return list.filter(isRecord).map((issue) => ({
+            key: text(issue.key),
+            rule: text(issue.rule),
+            severity: text(issue.severity),
+            component: text(issue.component),
+            ...(typeof issue.line === 'number' ? { line: issue.line } : {}),
+            message: shortText(text(issue.message), 300),
+          }));
+        } catch {
+          if (tries + 1 < ISSUE_TRIES) await sleepFn(growingWait(settings.pollIntervalMs, tries));
+        }
       }
+      return [];
     },
   };
 }
