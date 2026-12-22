@@ -3,11 +3,12 @@ import path from 'node:path';
 import { createWorkQueue, createWorkQueueSqliteEventStore, type ModelProvider } from '@future-agi/omega-core';
 import type { ExitCode } from '../result/build.ts';
 import { Redactor } from '../result/redact.ts';
+import { resolveInside } from '../util/safe-path.ts';
 import { describeError, sleep as realSleep } from '../util/text.ts';
 import { AgentRunner } from './agent-runner.ts';
 import type { NightContext } from './context.ts';
 import { EventLog } from './events.ts';
-import { jobWork, runJob } from './jobs.ts';
+import { jobWork, resumeBlockedRelease, runJob, type JobId } from './jobs.ts';
 import { acquireLock, ProcessRegistry } from './processes.ts';
 import { createProvider } from './providers.ts';
 import { createGhPullRequests, type PullRequests } from './pull-requests.ts';
@@ -18,6 +19,8 @@ import { loadTarget } from './target.ts';
 export interface NightOptions {
   targetPath: string;
   stateDir: string;
+  /** The folder `--state` must stay inside. Default: the current working folder. */
+  stateRoot?: string;
   log: (line: string) => void;
 }
 
@@ -37,11 +40,11 @@ const RETRY_MS = 500;
  * finished step is recorded there, so a killed process continues from the last finished step.
  */
 export async function runNight(options: NightOptions, deps: NightDeps = {}): Promise<ExitCode> {
-  const stateDir = path.resolve(options.stateDir);
   let lock: ReturnType<typeof acquireLock> | undefined;
   let registry: ProcessRegistry | undefined;
   let queue: ReturnType<typeof createWorkQueue> | undefined;
   try {
+    const stateDir = resolveInside(options.stateRoot ?? process.cwd(), options.stateDir, '--state');
     const target = await loadTarget(options.targetPath);
     mkdirSync(stateDir, { recursive: true });
     lock = acquireLock(stateDir);
@@ -61,7 +64,7 @@ export async function runNight(options: NightOptions, deps: NightDeps = {}): Pro
       events,
       redactor,
       agents: new AgentRunner({ provider, events, waitMs: target.usageLimit.waitMs, maxWaits: target.usageLimit.maxWaits, sleep }),
-      prs: deps.prs ?? createGhPullRequests(target, process.env),
+      prs: deps.prs ?? createGhPullRequests(target, process.env, sleep),
       sonar: deps.sonar ?? createSonarGate(target.sonar),
       sleep,
       log: options.log,
@@ -74,6 +77,11 @@ export async function runNight(options: NightOptions, deps: NightDeps = {}): Pro
     const expired = queue.expireLeases({ now: Date.now() + LEASE_MS + 1000 });
     if (expired.length > 0) events.append({ job: 'start', event: 'leases-recovered', result: { jobs: expired.map((i) => i.idempotencyKey) } });
     queue.enqueue(jobWork('map'));
+    // A restart tries again a release that a network problem blocked, once nothing else is waiting.
+    if (!queue.list().some((item) => item.state === 'queued' || item.state === 'leased')) {
+      const resume = resumeBlockedRelease(ctx);
+      if (resume !== undefined) queue.enqueue(resume);
+    }
     await drain(ctx, queue);
     const report = ctx.jobs.get<{ exitCode: ExitCode }>('report', 'result');
     options.log(`Report: ${path.join(stateDir, 'report.md')}`);
@@ -98,10 +106,13 @@ async function drain(ctx: NightContext, queue: ReturnType<typeof createWorkQueue
       continue;
     }
     const { item, leaseId } = leased;
-    const index = typeof item.payload.index === 'number' ? item.payload.index : undefined;
+    const id: JobId = {};
+    if (typeof item.payload.index === 'number') id.index = item.payload.index;
+    if (typeof item.payload.tag === 'string') id.tag = item.payload.tag;
+    if (typeof item.payload.retries === 'number') id.retries = item.payload.retries;
     ctx.events.append({ job: item.idempotencyKey, event: 'job-started', result: { attempt: item.attempts } });
     try {
-      const output = await runJob(ctx, item.kind, index);
+      const output = await runJob(ctx, item.kind, id);
       // Next jobs are queued before this one is completed, so a crash between the two loses nothing.
       for (const next of output.next) queue.enqueue(next);
       queue.complete(leaseId, { result: output.result });

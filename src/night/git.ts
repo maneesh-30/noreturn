@@ -2,6 +2,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { CouldNotTestError } from '../errors.ts';
 import { describeError, shortText } from '../util/text.ts';
+import { RetryableError } from './errors.ts';
+import { isTransientText } from './transient.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -22,7 +24,8 @@ export async function git(cwd: string, args: string[]): Promise<string> {
   } catch (error) {
     const stderr = (error as { stderr?: unknown }).stderr;
     const detail = typeof stderr === 'string' && stderr.trim() !== '' ? stderr : describeError(error);
-    throw new CouldNotTestError(`git ${args.slice(0, 2).join(' ')} failed: ${shortText(detail, 300)}`);
+    const message = `git ${args.slice(0, 2).join(' ')} failed: ${shortText(detail, 300)}`;
+    throw isTransientText(message) ? new RetryableError(message) : new CouldNotTestError(message);
   }
 }
 

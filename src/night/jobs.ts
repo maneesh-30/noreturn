@@ -11,6 +11,7 @@ import { parsePlan, plannerInput, type ReleaseSpec } from './planner.ts';
 import { acceptReport, fallbackReport, renderReport, reporterInput } from './reporter.ts';
 import { ReleaseRun, ensureReleaseBranch, type ReleaseOutcome } from './release.ts';
 import { describeError, shortText } from '../util/text.ts';
+import { growingWait } from './transient.ts';
 
 export type JobKind = 'map' | 'baseline' | 'plan' | 'release' | 'final' | 'report';
 
@@ -21,12 +22,27 @@ export interface JobOutput {
 
 export const MAX_JOB_ATTEMPTS = 20;
 
-export function jobWork(kind: JobKind, index?: number): EnqueueWorkInput {
+/** Who a job is: its release, the restart it belongs to, and how many times it was tried again. */
+export interface JobId {
+  index?: number;
+  /** Set by a restart that resumes blocked releases; it keeps the new jobs apart from the finished ones. */
+  tag?: string;
+  retries?: number;
+}
+
+export function jobWork(kind: JobKind, index?: number, id: JobId & { notBefore?: number } = {}): EnqueueWorkInput {
+  const retries = id.retries ?? 0;
+  const key = [kind + (index === undefined ? '' : `-${index}`), id.tag === undefined ? '' : `~${id.tag}`, retries > 0 ? `~try${retries}` : ''].join('');
+  const payload: JsonObject = {};
+  if (index !== undefined) payload.index = index;
+  if (id.tag !== undefined) payload.tag = id.tag;
+  if (retries > 0) payload.retries = retries;
   return {
-    idempotencyKey: index === undefined ? kind : `${kind}-${index}`,
+    idempotencyKey: key,
     kind,
-    payload: index === undefined ? {} : { index },
+    payload,
     maxAttempts: MAX_JOB_ATTEMPTS,
+    ...(id.notBefore === undefined ? {} : { notBefore: id.notBefore }),
   };
 }
 
@@ -45,7 +61,10 @@ interface BaselineSummary {
   ordinaryBugs: number;
 }
 
-const toReport = (result: JsonObject): JobOutput => ({ next: [jobWork('report')], result });
+const toReport = (result: JsonObject, tag?: string): JobOutput => ({
+  next: [jobWork('report', undefined, tag === undefined ? {} : { tag })],
+  result,
+});
 
 async function refsOf(ctx: NightContext): Promise<Refs> {
   return ctx.jobs.memo<Refs>('map', 'refs', async () => ({
@@ -186,12 +205,15 @@ function plannedReleases(ctx: NightContext): ReleaseSpec[] {
   return plan?.ok === true ? plan.releases : [];
 }
 
-async function releaseJob(ctx: NightContext, index: number): Promise<JobOutput> {
+const tagOf = (id: JobId): { tag: string } | Record<string, never> => (id.tag === undefined ? {} : { tag: id.tag });
+
+async function releaseJob(ctx: NightContext, id: JobId): Promise<JobOutput> {
+  const index = id.index ?? 0;
   const releases = plannedReleases(ctx);
   const spec = releases[index - 1];
   if (spec === undefined) {
     ctx.facts.add({ key: `release-${index}`, job: `release-${index}`, status: 'failed', detail: 'There is no such release in the plan.' });
-    return toReport({ step: `release-${index}`, status: 'failed' });
+    return toReport({ step: `release-${index}`, status: 'failed' }, id.tag);
   }
   const job = `release-${index}`;
   let outcome = ctx.jobs.get<ReleaseOutcome>(job, 'outcome');
@@ -199,18 +221,54 @@ async function releaseJob(ctx: NightContext, index: number): Promise<JobOutput> 
     outcome = await new ReleaseRun(ctx, index, spec).run();
     if (outcome.status === 'merged') ctx.jobs.set(job, 'outcome', outcome);
   }
+  // Only a block by a network problem can be tried again; a restart looks at this note.
+  const retryable = outcome.status === 'blocked' && outcome.retryable;
+  ctx.jobs.set(job, 'retryable', retryable);
+  if (retryable && outcome.status === 'blocked') {
+    const retries = id.retries ?? 0;
+    if (retries < ctx.target.blockedRetries) {
+      const waitMs = growingWait(ctx.target.usageLimit.waitMs, retries);
+      ctx.facts.add({
+        key: job,
+        job,
+        status: 'blocked',
+        detail: `${spec.title}: blocked by a network problem, to be tried again at ${new Date(Date.now() + waitMs).toISOString()}: ${outcome.reason}`,
+      });
+      ctx.events.append({ job, event: 'release-will-retry', result: { retries: retries + 1, waitMs, reason: outcome.reason } });
+      return {
+        next: [jobWork('release', index, { ...tagOf(id), retries: retries + 1, notBefore: Date.now() + waitMs })],
+        result: { step: job, status: 'blocked', retryIn: waitMs },
+      };
+    }
+  }
   const detail =
     outcome.status === 'merged'
       ? `${spec.title}: merged ${outcome.sha.slice(0, 10)} into ${ctx.target.releaseBranch} after ${outcome.attempts} attempt(s).`
       : outcome.status === 'waiting-for-sonarqube'
         ? `${spec.title}: waiting for SonarQube. Branch ${outcome.branch} holds ${outcome.sha.slice(0, 10)}; nothing was merged.`
-        : `${spec.title}: ${outcome.reason}`;
+        : `${spec.title}: ${outcome.reason}${retryable ? ` (still blocked after ${id.retries ?? 0} new tries; a restart tries it again)` : ''}`;
   ctx.facts.add({ key: job, job, status: outcome.status, detail });
-  if (outcome.status !== 'merged') return toReport({ step: job, status: outcome.status });
-  return { next: [index < releases.length ? jobWork('release', index + 1) : jobWork('final')], result: { step: job, status: 'merged' } };
+  if (outcome.status !== 'merged') return toReport({ step: job, status: outcome.status }, id.tag);
+  const following = index < releases.length ? jobWork('release', index + 1, tagOf(id)) : jobWork('final', undefined, tagOf(id));
+  return { next: [following], result: { step: job, status: 'merged' } };
 }
 
-async function finalJob(ctx: NightContext): Promise<JobOutput> {
+/**
+ * After a restart: a release that an earlier run left blocked by a network problem is tried again.
+ * Its new jobs get a tag, so they are not mistaken for the finished ones.
+ */
+export function resumeBlockedRelease(ctx: NightContext): EnqueueWorkInput | undefined {
+  const blocked = plannedReleases(ctx).findIndex(
+    (_spec, i) => ctx.jobs.get<boolean>(`release-${i + 1}`, 'retryable') === true && ctx.facts.list().some((f) => f.key === `release-${i + 1}` && f.status === 'blocked'),
+  );
+  if (blocked < 0) return undefined;
+  const restarts = (ctx.jobs.get<number>('night', 'restarts') ?? 0) + 1;
+  ctx.jobs.set('night', 'restarts', restarts);
+  ctx.events.append({ job: `release-${blocked + 1}`, event: 'blocked-release-resumed', result: { restart: restarts } });
+  return jobWork('release', blocked + 1, { tag: `s${restarts}` });
+}
+
+async function finalJob(ctx: NightContext, id: JobId): Promise<JobOutput> {
   const refs = await refsOf(ctx);
   const releases = plannedReleases(ctx);
   const shas = [refs.oldSha];
@@ -234,7 +292,7 @@ async function finalJob(ctx: NightContext): Promise<JobOutput> {
     if (step.answer !== 'no-break-found') allPassed = false;
   }
   ctx.facts.add({ key: 'final', job: 'final', status: allPassed ? 'no-break-found' : 'not-passed', detail: answers.join('; ') });
-  return toReport({ step: 'final', status: allPassed ? 'no-break-found' : 'not-passed' });
+  return toReport({ step: 'final', status: allPassed ? 'no-break-found' : 'not-passed' }, id.tag);
 }
 
 /** 0 everything merged and the path checks passed or nothing broke, 1 a person is needed, 2 could not test. */
@@ -274,7 +332,7 @@ async function reportJob(ctx: NightContext): Promise<JobOutput> {
   return { next: [], result: { step: 'report', exitCode } };
 }
 
-export async function runJob(ctx: NightContext, kind: string, index: number | undefined): Promise<JobOutput> {
+export async function runJob(ctx: NightContext, kind: string, id: JobId): Promise<JobOutput> {
   switch (kind) {
     case 'map':
       return mapJob(ctx);
@@ -283,9 +341,9 @@ export async function runJob(ctx: NightContext, kind: string, index: number | un
     case 'plan':
       return planJob(ctx);
     case 'release':
-      return releaseJob(ctx, index ?? 0);
+      return releaseJob(ctx, id);
     case 'final':
-      return finalJob(ctx);
+      return finalJob(ctx, id);
     case 'report':
       return reportJob(ctx);
     default:

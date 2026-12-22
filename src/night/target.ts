@@ -55,13 +55,17 @@ export interface Target {
   maxAttempts: number;
   maxReleases: number;
   usageLimit: { waitMs: number; maxWaits: number };
+  /** Single `gh` and git requests: a growing wait between tries. */
+  retry: { baseMs: number; maxTries: number };
+  /** How many times a release blocked by a network problem is tried again in one run. */
+  blockedRetries: number;
   commandTimeoutMs: number;
 }
 
 const TOP_KEYS = [
   'repo', 'oldRef', 'newRef', 'releaseBranch', 'remote', 'prepare', 'build', 'allowedPaths', 'check',
   'map', 'tirion', 'gh', 'provider', 'sonar', 'publish', 'maxAttempts', 'maxReleases', 'usageLimit',
-  'commandTimeoutMs',
+  'commandTimeoutMs', 'retry', 'blockedRetries',
 ];
 const REF = /^[A-Za-z0-9_][A-Za-z0-9._/@^~-]*$/;
 const BRANCH = /^[A-Za-z0-9_][A-Za-z0-9._/-]*$/;
@@ -155,6 +159,7 @@ export function parseTarget(raw: unknown, baseDir: string): Target {
   const tirion = section(root, 'tirion', ['command', 'args', 'env', 'timeoutSeconds'], issues);
   const gh = section(root, 'gh', ['command', 'args'], issues);
   const usage = section(root, 'usageLimit', ['waitMs', 'maxWaits'], issues);
+  const retry = section(root, 'retry', ['baseMs', 'maxTries'], issues);
   const remote = optString(root, 'remote', 'target', issues, 'origin');
   if (!BRANCH.test(remote)) issues.push('remote is not a plain remote name');
   if (root.publish !== undefined && typeof root.publish !== 'boolean') issues.push('publish must be true or false');
@@ -186,6 +191,11 @@ export function parseTarget(raw: unknown, baseDir: string): Target {
       waitMs: readInt(usage, 'waitMs', 'usageLimit', issues, { min: 1, max: 86_400_000, fallback: 300_000 }) ?? 300_000,
       maxWaits: readInt(usage, 'maxWaits', 'usageLimit', issues, { min: 0, max: 1000, fallback: 100 }) ?? 100,
     },
+    retry: {
+      baseMs: readInt(retry, 'baseMs', 'retry', issues, { min: 1, max: 600_000, fallback: 2000 }) ?? 2000,
+      maxTries: readInt(retry, 'maxTries', 'retry', issues, { min: 1, max: 20, fallback: 6 }) ?? 6,
+    },
+    blockedRetries: readInt(root, 'blockedRetries', 'target', issues, { min: 0, max: 100, fallback: 8 }) ?? 8,
     commandTimeoutMs: readInt(root, 'commandTimeoutMs', 'target', issues, { min: 1000, max: 7_200_000, fallback: 1_800_000 }) ?? 1_800_000,
   };
   if (issues.length > 0) throw new ConfigError(issues);

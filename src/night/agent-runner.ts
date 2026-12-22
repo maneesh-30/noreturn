@@ -3,7 +3,7 @@ import path from 'node:path';
 import { runAgent, type ModelProvider } from '@future-agi/omega-core';
 import { describeError } from '../util/text.ts';
 import type { EventLog } from './events.ts';
-import { isUsageLimitText } from './providers.ts';
+import { growingWait, isTransientText } from './transient.ts';
 
 export type AgentName = 'mapper' | 'planner' | 'fix-manager' | 'reporter';
 
@@ -57,12 +57,14 @@ export class AgentRunner {
         return text;
       } catch (error) {
         const text = chainText(error);
-        if (!isUsageLimitText(text) || waits >= this.options.maxWaits) {
+        if (!isTransientText(text) || waits >= this.options.maxWaits) {
           events.append({ job, agent: name, event: 'agent-failed', result: { error: describeError(error) } });
           throw error;
         }
-        events.append({ job, agent: name, event: 'usage-limit', result: { waitMs: this.options.waitMs, wait: waits + 1 } });
-        await this.options.sleep(this.options.waitMs);
+        // A usage limit or a dropped connection: wait, longer each time, and ask again.
+        const waitMs = growingWait(this.options.waitMs, waits);
+        events.append({ job, agent: name, event: 'usage-limit', result: { waitMs, wait: waits + 1, reason: describeError(error) } });
+        await this.options.sleep(waitMs);
       }
     }
   }

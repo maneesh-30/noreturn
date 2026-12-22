@@ -1,7 +1,9 @@
 import { CouldNotTestError } from '../errors.ts';
 import { runCommand } from '../lab/process.ts';
-import { shortText } from '../util/text.ts';
+import { shortText, sleep as realSleep } from '../util/text.ts';
+import { RetryableError } from './errors.ts';
 import { isRecord } from './json.ts';
+import { isTransientText, retryTransient } from './transient.ts';
 import type { Target } from './target.ts';
 
 export interface PullRequest {
@@ -15,8 +17,12 @@ export interface PullRequests {
   create(input: { branch: string; base: string; title: string; body: string }): Promise<PullRequest>;
 }
 
-export function createGhPullRequests(target: Target, env: NodeJS.ProcessEnv): PullRequests {
-  async function gh(args: string[]): Promise<string> {
+export function createGhPullRequests(
+  target: Target,
+  env: NodeJS.ProcessEnv,
+  sleep: (ms: number) => Promise<void> = realSleep,
+): PullRequests {
+  async function ghOnce(args: string[]): Promise<string> {
     const result = await runCommand(target.gh.command, {
       args: [...target.gh.args, ...args],
       cwd: target.repo,
@@ -24,9 +30,21 @@ export function createGhPullRequests(target: Target, env: NodeJS.ProcessEnv): Pu
       timeoutMs: 120_000,
     });
     if (result.timedOut || result.code !== 0) {
-      throw new CouldNotTestError(`gh ${args.slice(0, 2).join(' ')} failed: ${shortText(result.stderr || result.stdout, 300)}`);
+      const message = `gh ${args.slice(0, 2).join(' ')} failed: ${shortText(result.stderr || result.stdout, 300)}`;
+      // A dropped connection is waited out; any other failure is final for this step.
+      throw result.timedOut || isTransientText(message) ? new RetryableError(message) : new CouldNotTestError(message);
     }
     return result.stdout;
+  }
+
+  /** A single failed request is tried again with a growing wait before giving up. */
+  function gh(args: string[]): Promise<string> {
+    return retryTransient(() => ghOnce(args), {
+      baseMs: target.retry.baseMs,
+      maxTries: target.retry.maxTries,
+      sleep,
+      isTransient: (error) => error instanceof RetryableError,
+    });
   }
 
   async function find(branch: string): Promise<PullRequest | undefined> {

@@ -5,8 +5,13 @@ export class WaitingForSonarError extends CouldNotTestError {
   override name = 'WaitingForSonarError';
 }
 
+/** A network or provider problem. The step is tried again later; it is not a final answer. */
+export class RetryableError extends CouldNotTestError {
+  override name = 'RetryableError';
+}
+
 /** SonarQube gave no usable answer (NONE, an error or a timeout). That is never a pass. */
-export class GateUnavailableError extends CouldNotTestError {
+export class GateUnavailableError extends RetryableError {
   override name = 'GateUnavailableError';
 }
 

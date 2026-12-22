@@ -2,12 +2,13 @@ import { existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { runVerifiedTaskTree, type CertifyResult, type SolveResult } from '@future-agi/omega-core';
 import { CouldNotTestError } from '../errors.ts';
-import { runCommand } from '../lab/process.ts';
+import { runCommand, type CommandResult } from '../lab/process.ts';
 import { shortText } from '../util/text.ts';
 import { ensureCheckout, runPrepare } from './checkouts.ts';
 import { runPairCheck } from './check-runner.ts';
 import { scrubbedEnv, stateSub, type NightContext } from './context.ts';
-import { AttemptsExhaustedError, GateUnavailableError, WaitingForSonarError } from './errors.ts';
+import { AttemptsExhaustedError, GateUnavailableError, RetryableError, WaitingForSonarError } from './errors.ts';
+import { growingWait, isTransientText } from './transient.ts';
 import { buildTirionTask, fixManagerInput, parseTaskText } from './fix-manager.ts';
 import { branchExists, changedPaths, commitAll, git, isAncestor, remoteHead } from './git.ts';
 import { slug } from './json.ts';
@@ -19,7 +20,8 @@ export type ReleaseOutcome =
   | { status: 'merged'; sha: string; branch: string; attempts: number }
   | { status: 'failed'; reason: string; attempts: number }
   | { status: 'waiting-for-sonarqube'; branch: string; sha: string; attempts: number }
-  | { status: 'blocked'; reason: string; attempts: number };
+  /** `retryable` is set when a network or provider problem blocked it: it is tried again later. */
+  | { status: 'blocked'; reason: string; attempts: number; retryable: boolean };
 
 interface Checkpoint {
   baseSha?: string;
@@ -134,13 +136,29 @@ export class ReleaseRun {
     }
     const task = buildTirionTask({ spec: this.spec, managerText, allowedPaths: target.allowedPaths, feedback });
     const seconds = target.tirion.timeoutSeconds;
-    this.event('tirion-start', { attempt });
-    const run = await runCommand(target.tirion.command, {
-      args: [...target.tirion.args, '--prompt', task, '--timeout', String(seconds), '--format', 'result-json', '--prompt-permission-mode', 'fail-on-ask'],
-      cwd: this.worktree,
-      env: scrubbedEnv(this.ctx),
-      timeoutMs: (seconds + 120) * 1000,
-    });
+    let run: CommandResult;
+    for (let waits = 0; ; waits += 1) {
+      this.event('tirion-start', { attempt, wait: waits });
+      run = await runCommand(target.tirion.command, {
+        args: [...target.tirion.args, '--prompt', task, '--timeout', String(seconds), '--format', 'result-json', '--prompt-permission-mode', 'fail-on-ask'],
+        cwd: this.worktree,
+        env: scrubbedEnv(this.ctx),
+        timeoutMs: (seconds + 120) * 1000,
+      });
+      const output = `${run.stderr} ${run.stdout}`.slice(-2000);
+      // A usage limit or a lost connection is not the work's failure: the attempt is not counted.
+      if (run.timedOut || run.code === 0 || !isTransientText(output)) break;
+      const reason = shortText(output.slice(-300), 200);
+      this.patch({ attempts: attempt - 1, state: 'idle' });
+      if (waits >= target.usageLimit.maxWaits) {
+        this.event('tirion-gave-up', { attempt, reason });
+        throw new RetryableError(`Tirion kept losing its connection or hitting a usage limit: ${reason}`);
+      }
+      const waitMs = growingWait(target.usageLimit.waitMs, waits);
+      this.event('tirion-interrupted', { attempt, waitMs, reason });
+      await this.ctx.sleep(waitMs);
+      this.patch({ attempts: attempt, state: 'solving' });
+    }
     const tirionOk = !run.timedOut && run.code === 0;
     const note = run.timedOut ? 'Tirion timed out.' : `Tirion exited with code ${String(run.code)}: ${shortText(`${run.stderr} ${run.stdout}`.slice(-400), 300)}`;
     this.event('tirion-end', { attempt, ok: tirionOk, note: tirionOk ? undefined : note });
@@ -224,13 +242,13 @@ export class ReleaseRun {
       this.event('pull-request-opened', { number: pr.number });
     }
     this.patch({ pullRequest: pr.number });
-    const result = await sonar.gate({ pullRequest: pr.number, branch });
+    const result = await sonar.gate({ pullRequest: pr.number, branch, sha });
     this.event('sonar-gate', { status: result.status, detail: result.detail });
     if (result.passed) return undefined;
     if (result.status !== 'ERROR' && result.status !== 'WARN') {
       throw new GateUnavailableError(`SonarQube gave no usable answer (${result.status}): ${result.detail}`);
     }
-    const issues = await sonar.openIssues({ pullRequest: pr.number, branch });
+    const issues = await sonar.openIssues({ pullRequest: pr.number, branch, sha });
     return `The SonarQube quality gate is ${result.status} for the pull request. Open issues:\n${issueLines(issues)}`;
   }
 
@@ -276,7 +294,9 @@ export class ReleaseRun {
         return { status: 'waiting-for-sonarqube', branch: cp.branch ?? '', sha: cp.solvedSha ?? '', attempts: cp.attempts };
       }
       if (error instanceof AttemptsExhaustedError) return { status: 'failed', reason: message, attempts: cp.attempts };
-      if (error instanceof CouldNotTestError) return { status: 'blocked', reason: message, attempts: cp.attempts };
+      if (error instanceof CouldNotTestError) {
+        return { status: 'blocked', reason: message, attempts: cp.attempts, retryable: error instanceof RetryableError };
+      }
       throw error;
     }
   }

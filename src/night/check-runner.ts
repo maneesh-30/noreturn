@@ -96,7 +96,13 @@ export async function runPairCheck(
   const configPath = await writeDerivedConfig(ctx, name, oldFolder, newFolder, options.additions ?? readMapped(ctx));
   const outDir = stateSub(ctx, 'checks', name);
   const lines: string[] = [];
-  const exitCode = await runCheck({ configPath, outDir, log: (line) => lines.push(line), aloneOnly: options.aloneOnly === true });
+  const exitCode = await runCheck({
+    configPath,
+    outDir,
+    outRoot: ctx.stateDir,
+    log: (line) => lines.push(line),
+    aloneOnly: options.aloneOnly === true,
+  });
   let result: ResultFile;
   try {
     result = JSON.parse(await readFile(path.join(outDir, 'result.json'), 'utf8')) as ResultFile;
