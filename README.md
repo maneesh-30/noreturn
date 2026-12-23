@@ -6,9 +6,10 @@ When you update an app, the old and the new version often run side by side for a
 database. If the update changes that database, the old version can break. And past a certain point,
 going back to the old version no longer works.
 
-NoReturn finds that point before you reach it. It runs both versions on one test database, shows what
-breaks and when, and then works through the night: it splits the update into small releases, has
-[Tirion](https://www.sonarsource.com/) write each one, tests it, and merges it only when every check passes.
+NoReturn finds that point before you reach it. It runs both versions on one test database and shows
+what breaks and when. Then it works through the night. It splits the update into small releases.
+[Tirion](https://www.sonarsource.com/) writes each one. NoReturn tests each release and merges it only
+when every check passes.
 
 ![The report NoReturn wrote after our long run](docs/report.png)
 
