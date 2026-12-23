@@ -38,3 +38,8 @@ You may also see **NEEDS YOU** or **NOT FINISHED**. NEEDS YOU means a person has
 NOT FINISHED means the work on that upgrade has not ended.
 
 The **pull request numbers** are links to the small releases of that upgrade.
+
+## The problems list
+
+This list shows what went wrong during the run, in order, and how each problem ended. The heading
+tells you if all were solved. A long list with "all solved" leaves you nothing to fix there.
