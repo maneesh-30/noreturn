@@ -5,6 +5,8 @@
 Built for the [Night Shift hackathon](https://www.wemakedevs.org/hackathons/nightshift) by WeMakeDevs, with
 Sonar and Future AGI.
 
+**[Watch the demo video](https://www.youtube.com/watch?v=0JW1UXhLEv0)** (2 minutes)
+
 When you update an app, the old and the new version often run side by side for a while, on the same
 database. If the update changes that database, the old version can break. And past a certain point,
 going back to the old version no longer works.
