@@ -156,6 +156,22 @@ describe('the text for a failed build', () => {
   });
 });
 
+describe('maxAttempts', () => {
+  const base = { repo: '.', oldRef: 'v1', newRef: 'v2', releaseBranch: 'release/x', prepare: 'true', build: 'true', allowedPaths: ['src/**'], check: { config: 'check.json' }, sonar: { projectKey: 'k' } };
+
+  it('allows 1 to 6, defaults to 3, and refuses 0 and 7', () => {
+    assert.equal(parseTarget(base, '/base').maxAttempts, 3);
+    for (const value of [1, 5, 6]) assert.equal(parseTarget({ ...base, maxAttempts: value }, '/base').maxAttempts, value);
+    for (const value of [0, 7]) assert.throws(() => parseTarget({ ...base, maxAttempts: value }, '/base'), /maxAttempts/);
+  });
+
+  it('remembers enough failures for six attempts', () => {
+    let known: string[] = [];
+    for (const failure of ['1', '2', '3', '4', '5']) known = rememberFailure(known, failure);
+    assert.deepEqual(known, ['1', '2', '3', '4', '5']);
+  });
+});
+
 describe('the quick check setting', () => {
   const base = { repo: '.', oldRef: 'v1', newRef: 'v2', releaseBranch: 'release/x', prepare: 'true', build: 'true', allowedPaths: ['src/**'], check: { config: 'check.json' }, sonar: { projectKey: 'k' } };
   const spec = { id: 'r', title: 'T', goal: 'G', undo: 'U', startFrom: 'previous' as const };

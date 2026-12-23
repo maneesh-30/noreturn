@@ -149,7 +149,6 @@ describe('the night loop blocks a release that is not certified', () => {
   });
 
   it('the failures of earlier attempts reach the third attempt', LONG, async () => {
-    const brokenBuild: TirionAttempt = { ops: [{ write: { path: 'migrate.mjs', content: 'this is not ( valid javascript\n' } }] };
     const fixture = createNightFixture(lab.pg(), await newPorts(), { attempts: [brokenBuild, { ops: [], exit: 1 }, repairedFix], maxAttempts: 3 });
     const { exitCode, lines } = await runInProcess(fixture);
     assert.equal(exitCode, 0, lines.join('\n'));
@@ -160,6 +159,27 @@ describe('the night loop blocks a release that is not certified', () => {
     assert.match(third.slice(0, third.indexOf(title)), /The exact failure was:\nTirion did not finish/);
     assert.match(third.slice(third.indexOf(title)), /The build command failed/);
     assert.equal(readFacts(fixture).find((f) => f.key === 'release-1')?.status, 'merged');
+  });
+
+  const brokenBuild: TirionAttempt = { ops: [{ write: { path: 'migrate.mjs', content: 'this is not ( valid javascript\n' } }] };
+
+  it('a release that fails four times and passes on the fifth attempt is merged', LONG, async () => {
+    const fixture = createNightFixture(lab.pg(), await newPorts(), { attempts: [brokenBuild, brokenBuild, brokenBuild, brokenBuild, repairedFix], maxAttempts: 5 });
+    const { exitCode, lines } = await runInProcess(fixture);
+    assert.equal(exitCode, 0, lines.join('\n'));
+    const release = tirionPrompts(fixture).filter((p) => p.attempt >= 1).slice(0, 5);
+    assert.equal(release.length, 5);
+    assert.equal(readFacts(fixture).find((f) => f.key === 'release-1')?.status, 'merged');
+    assert.match(readFacts(fixture).find((f) => f.key === 'release-1')?.detail ?? '', /after 5 attempt/);
+  });
+
+  it('a target with 5 attempts stops after the fifth failed attempt', LONG, async () => {
+    const fixture = createNightFixture(lab.pg(), await newPorts(), { attempts: [brokenBuild], maxAttempts: 5 });
+    const { exitCode } = await runInProcess(fixture);
+    assert.equal(exitCode, 1);
+    assert.equal(tirionPrompts(fixture).length, 5, 'exactly five attempts, not six');
+    assert.equal(readFacts(fixture).find((f) => f.key === 'release-1')?.status, 'failed');
+    assert.equal(releaseHead(fixture), fixture.oldSha);
   });
 
   it('a release in which Tirion changes nothing is refused', LONG, async () => {

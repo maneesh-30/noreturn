@@ -226,7 +226,7 @@ export function parseTarget(raw: unknown, baseDir: string): Target {
     provider: parseProvider(root, baseDir, issues),
     sonar: parseSonar(root, baseDir, issues),
     publish: root.publish === true,
-    maxAttempts: readInt(root, 'maxAttempts', 'target', issues, { min: 1, max: 3, fallback: 3 }) ?? 3,
+    maxAttempts: readInt(root, 'maxAttempts', 'target', issues, { min: 1, max: 6, fallback: 3 }) ?? 3,
     maxReleases: readInt(root, 'maxReleases', 'target', issues, { min: 1, max: 20, fallback: 6 }) ?? 6,
     usageLimit: {
       waitMs: readInt(usage, 'waitMs', 'usageLimit', issues, { min: 1, max: 86_400_000, fallback: 300_000 }) ?? 300_000,
