@@ -48,7 +48,9 @@ export function appError(text: string): string {
 // ---- a failed build ----
 
 const BUILD_PREFIX = /The build command failed \([^)]*\):\s*(?:Error lines:\s*)?/;
-const REAL_ERROR = /(?:[^\s()]+\(\d+,\d+\): )?error TS\d+: |\b\w*Error(?: \[\w+\])?: |\bFAIL |error\[E\d+\]: |[✖✗] |\bnot ok \d+ /;
+/** The plain marker of a real error. A file in front of `error TS` and the word in front of `Error` are looked up by `realError`. */
+const REAL_ERROR = /error TS\d+: |Error(?: \[\w+\])?: |\bFAIL |error\[E\d+\]: |[✖✗] |\bnot ok \d+ /;
+const FILE_BEFORE = /\(\d+,\d+\): $/;
 const NEXT_LINE = /\s(?:npm (?:error|ERR!|warn|notice)\b|(?:[^\s()]+\(\d+,\d+\): )?error TS\d+: |>\s\S+@[\d.]+\s)/;
 const NPM_BEFORE = /\bnpm (?:error|ERR!|warn) $/;
 const WORKTREE_PREFIX = /^.*[\\/](?:release-worktree|worktrees[\\/][^\\/]+|checkouts[\\/][^\\/]+)[\\/]/;
@@ -61,17 +63,35 @@ function withoutStatePath(word: string): string {
   return inside === word ? (word.split(SEPARATORS).at(-1) ?? word) : inside;
 }
 
+/** Where a real error in the chunk starts and ends, with its `src/a.ts(3,4): ` file or the whole name such as `TypeError` in front. */
+function realError(chunk: string): { start: number; end: number } | undefined {
+  const found = REAL_ERROR.exec(chunk);
+  if (found === null) return undefined;
+  const end = found.index + found[0].length;
+  let start = found.index;
+  if (found[0].startsWith('Error')) {
+    while (start > 0 && /\w/.test(chunk.charAt(start - 1))) start--;
+  } else if (found[0].startsWith('error TS')) {
+    const open = FILE_BEFORE.exec(chunk.slice(0, start))?.index;
+    if (open !== undefined) {
+      let file = open;
+      while (file > 0 && !/[\s()]/.test(chunk.charAt(file - 1))) file--;
+      if (file < open) start = file;
+    }
+  }
+  return { start, end };
+}
+
 /**
  * The first line of a failed build's text that holds a real compiler or test error, or undefined. npm's own lines do
  * not count. The text may be flat (the log keeps it as one line), so a line also ends where the next error or npm line starts.
  */
 export function buildErrorLine(evidence: string): string | undefined {
   for (const chunk of evidence.replace(BUILD_PREFIX, '').split('\n')) {
-    const found = REAL_ERROR.exec(chunk);
-    if (found === null || NPM_BEFORE.test(chunk.slice(0, found.index))) continue;
-    const from = found.index + found[0].length;
-    const next = chunk.slice(from).search(NEXT_LINE);
-    const line = chunk.slice(found.index, next < 0 ? undefined : from + next);
+    const found = realError(chunk);
+    if (found === undefined || NPM_BEFORE.test(chunk.slice(0, found.start))) continue;
+    const next = chunk.slice(found.end).search(NEXT_LINE);
+    const line = chunk.slice(found.start, next < 0 ? undefined : found.end + next);
     return shortText(line.split(/\s+/).map(withoutStatePath).join(' '), MAX_LINE);
   }
   return undefined;

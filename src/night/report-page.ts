@@ -49,7 +49,7 @@ function boardRow(row: BoardRow, flap: Flap): string {
   const note = row.small === '' ? '' : `<small>${e(row.small)}</small>`;
   const name = row.split ? flap(row.name, '', row.spoken) : `<span class="name" title="${e(row.name)}">${e(row.name)}</span>`;
   const status = flap(row.status, TONES[row.status]);
-  return `<tr class="row" role="row"><td class="t" role="cell">${e(row.time)}</td><th scope="row" role="rowheader">${name}</th><td class="what" role="cell">${e(row.what)}${note}</td><td class="pr" role="cell">${each(row.prs, link)}</td><td class="st" role="cell">${status}</td></tr>`;
+  return `<tr class="row" role="row"><td class="t">${e(row.time)}</td><th scope="row" role="rowheader">${name}</th><td class="what">${e(row.what)}${note}</td><td class="pr">${each(row.prs, link)}</td><td class="st">${status}</td></tr>`;
 }
 
 function board(run: RunView, clock: Clock): string {

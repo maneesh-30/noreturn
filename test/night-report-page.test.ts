@@ -11,7 +11,7 @@ import { makeClock, versionsInName } from '../src/night/report-format.ts';
 import type { PageInput } from '../src/night/report-model.ts';
 import { renderReportPage } from '../src/night/report-page.ts';
 import { PAGE_STYLE } from '../src/night/report-style.ts';
-import { acceptReport } from '../src/night/reporter.ts';
+import { acceptReport, withoutNames } from '../src/night/reporter.ts';
 import type { Fact } from '../src/night/state.ts';
 import { Redactor } from '../src/result/redact.ts';
 import { fact, lines, log, MIN, T0, tmp, type Row } from './helpers/report.ts';
@@ -425,7 +425,8 @@ describe('targets that were not started', () => {
   it('puts them in one row at the end of the board, with the reason and their versions, and no time or duration', () => {
     assert.equal(html.match(/aria-label="NOT STARTED"/g)?.length, 1);
     assert.match(html, /aria-label="3 upgrades"/);
-    assert.match(html, /<td class="t" role="cell"><\/td><th scope="row" role="rowheader"><div class="f " role="img" aria-label="3 upgrades">/);
+    assert.match(html, /<td class="t"><\/td><th scope="row" role="rowheader"><div class="f " role="img" aria-label="3 upgrades">/);
+    assert.doesNotMatch(html, /<td[^>]*\srole=/);
     assert.match(html, /Not started: too little free disk space\.<small>2\.11→2\.12, 2\.12→2\.14, 2\.10→2\.11<\/small>/);
     assert.ok(html.indexOf('aria-label="READY"') < html.indexOf('aria-label="3 upgrades"'));
     assert.doesNotMatch(html, /aria-label="2\.11 to 2\.12"/);
@@ -437,7 +438,7 @@ describe('targets that were not started', () => {
 
   it('shows one such target as a row of its own, without a start time, with the numbers', () => {
     const alone = pageOf([lowDisk(0, waiting[0] ?? '', 3.2)], [bare(waiting[0] ?? '')]);
-    assert.match(alone, /<td class="t" role="cell"><\/td><th[^>]*><div class="f " role="img" aria-label="2\.11 to 2\.12">/);
+    assert.match(alone, /<td class="t"><\/td><th[^>]*><div class="f " role="img" aria-label="2\.11 to 2\.12">/);
     assert.match(alone, /Not started: 3\.2 GB free, 10 GB needed\./);
     assert.doesNotMatch(alone, /<small>[^<]*(min|so far)/);
     assert.match(alone, /<b>2\.11 to 2\.12 was not started<\/b><span>/);
@@ -489,6 +490,15 @@ describe('short error text', () => {
     assert.equal(buildErrorLine(`npm error TypeError: x is not a function\nTypeError: y is not a function at ${state}/src/c.ts`), 'TypeError: y is not a function at src/c.ts');
   });
 
+  it('finds a real error in a text of 200,000 characters without spaces in less than 2 seconds', () => {
+    const started = Date.now();
+    assert.equal(buildErrorLine('a'.repeat(200_000)), undefined);
+    assert.equal(buildErrorLine('(1,2):'.repeat(33_000)), undefined);
+    assert.equal(buildErrorLine(`${'x'.repeat(200_000)}(3,4): error TS2322: bad`)?.startsWith('x'.repeat(100)), true);
+    assert.equal(buildErrorLine(`${'w'.repeat(200_000)}Error: bad`)?.startsWith('w'.repeat(100)), true);
+    assert.ok(Date.now() - started < 2000, `${Date.now() - started} ms`);
+  });
+
   it('says only that the build command failed when no line holds a real error', () => {
     const flat = `The build command failed (exit 1): Error lines: npm error code ELIFECYCLE npm error path ${state} npm error command failed`;
     assert.equal(buildErrorLine(flat), undefined);
@@ -534,6 +544,15 @@ describe('claims the Reporter may not make', () => {
     ]) {
       assert.equal(acceptReport(text), text, text);
     }
+  });
+
+  it('checks a text of 200,000 characters without spaces in less than 2 seconds', () => {
+    const started = Date.now();
+    for (const text of ['a'.repeat(200_000), 'safe'.repeat(50_000), `${'a/'.repeat(100_000)}safe`]) {
+      assert.equal(withoutNames(text, []).length <= text.length, true);
+    }
+    assert.equal(withoutNames(`${'a'.repeat(200_000)} safe/1`, []), `${'a'.repeat(200_000)} `);
+    assert.ok(Date.now() - started < 2000, `${Date.now() - started} ms`);
   });
 
   it('lets a quoted step name copied from a fact stand', () => {
