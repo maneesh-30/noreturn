@@ -62,6 +62,30 @@ export async function changedPaths(worktree: string, base: string, head: string)
   return out.split('\0').filter((line) => line !== '');
 }
 
+async function isBlobIn(worktree: string, rev: string, file: string): Promise<boolean> {
+  try {
+    return (await git(worktree, ['cat-file', '-t', `${rev}:${file}`])) === 'blob';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Puts every path back to exactly what it is in `base` (added files are removed, deleted files come
+ * back), then makes the one commit on top of `base` again. Returns the commit that is HEAD afterwards.
+ * Paths are literal: no pattern is expanded. Removals go first, so a file that took the place of a folder
+ * (or the other way round) cannot be in the way of a restore.
+ */
+export async function putPathsBack(worktree: string, base: string, paths: string[], message: string): Promise<string> {
+  const known: string[] = [];
+  const added: string[] = [];
+  for (const file of paths) (await isBlobIn(worktree, base, file) ? known : added).push(file);
+  for (const file of added) await git(worktree, ['--literal-pathspecs', 'rm', '-q', '-f', '-r', '--ignore-unmatch', '--', file]);
+  for (const file of known) await git(worktree, ['--literal-pathspecs', 'checkout', base, '--', file]);
+  await git(worktree, ['reset', '--soft', base]);
+  return commitAll(worktree, message);
+}
+
 export async function isAncestor(repo: string, ancestor: string, descendant: string): Promise<boolean> {
   return gitSucceeds(repo, ['merge-base', '--is-ancestor', ancestor, descendant]);
 }

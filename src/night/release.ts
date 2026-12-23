@@ -2,21 +2,23 @@ import { existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { runVerifiedTaskTree, type CertifyResult, type SolveResult } from '@future-agi/omega-core';
 import { CouldNotTestError } from '../errors.ts';
+import { isRateLimitStop, RATE_LIMIT_REASON } from '../judge/rate-limit.ts';
 import { runCommand, type CommandResult } from '../lab/process.ts';
 import { shortText } from '../util/text.ts';
 import { ensureCheckout, runPrepare } from './checkouts.ts';
-import { runPairCheck } from './check-runner.ts';
+import { runPairCheck, type PairCheck } from './check-runner.ts';
 import { scrubbedEnv, stateSub, type NightContext } from './context.ts';
 import { AttemptsExhaustedError, GateUnavailableError, RetryableError, WaitingForSonarError } from './errors.ts';
-import { growingWait, isTransientText } from './transient.ts';
-import { buildTirionTask, fixManagerInput, parseTaskText, type ReleaseContext } from './fix-manager.ts';
-import { branchExists, changedPaths, commitAll, git, gitSucceeds, isAncestor, remoteHead } from './git.ts';
+import { connectionWait, growingWait } from './transient.ts';
+import { buildTirionTask, earlierFailures, fixManagerInput, parseTaskText, rememberFailure, type ReleaseContext } from './fix-manager.ts';
+import { branchExists, changedPaths, commitAll, git, gitSucceeds, isAncestor, putPathsBack, remoteHead } from './git.ts';
+import { readTirionResult, type TirionResult } from './tirion-result.ts';
 import { branchPrefixOf } from './target.ts';
 import { recordWorktree } from './worktrees.ts';
 import { slug } from './json.ts';
 import { pathViolations } from './paths.ts';
 import type { ReleaseSpec } from './planner.ts';
-import type { SonarIssue } from './sonar.ts';
+import { gateFailureText } from './sonar.ts';
 
 export type ReleaseOutcome =
   | { status: 'merged'; sha: string; branch: string; attempts: number }
@@ -35,13 +37,78 @@ interface Checkpoint {
   attempts: number;
   state: 'idle' | 'solving' | 'solved' | 'failed' | 'passed';
   feedback?: string;
+  /** Every failure of this release, newest last (at most 5). Missing in older checkpoints. */
+  failures?: string[];
   solvedSha?: string;
   tirionOk?: boolean;
   tirionNote?: string;
+  /** Tirion ended its own turn without finishing; the executed checks still decide. */
+  tirionUnfinished?: boolean;
+  /** The target's quick check, run once on the starting code: it passed (`ready`) or could not be used. Missing: not run yet. */
+  quickCheck?: 'ready' | 'not-usable';
   pullRequest?: number;
 }
 
 const TAIL = 2500;
+const MAX_PUT_BACK_LISTED = 20;
+
+/** Added to the task of a repeated start, after Tirion's answer was cut off. */
+const CUT_OFF_NOTE =
+  'An earlier run of this same task was cut off. The working folder may already hold part of the work. Look at `git status` and `git diff` first, then continue from there.';
+
+const TIMED_OUT: TirionResult = { status: 'failed', reason: 'Tirion timed out.' };
+
+interface PathCheck {
+  /** The commit to go on with: the corrected one when paths were put back. */
+  sha: string;
+  changed: string[];
+  /** One line naming the files that were put back; it starts every later failure text. */
+  putBackLine?: string;
+  failure?: string;
+}
+
+/**
+ * The text for a check that did not say no-break-found. The app's own rate limit is not something Tirion can
+ * fix: that check is blocked (tried again later), never failed. Lines about 429 answers are left out of the text.
+ */
+export function checkFailureText(check: Pick<PairCheck, 'exitCode' | 'result' | 'lines'>): string {
+  if (isRateLimitStop(check.result)) {
+    throw new RetryableError(`The check could not be completed: the app's own rate limit answered (429). ${check.result.error ?? ''}`);
+  }
+  const lines = check.lines.filter((line) => !line.includes(RATE_LIMIT_REASON));
+  return `noreturn check between the previous release and this one did not say no-break-found (exit ${check.exitCode}):\n${lines.join('\n').slice(0, TAIL)}`;
+}
+
+const MAX_ERROR_LINES = 15;
+const MAX_ERROR_LINE_CHARS = 300;
+
+/** The lines of the output that hold the word "error": at most 15, no repeats, each cut at 300 characters. */
+function errorLinesOf(output: string): string[] {
+  const found = new Set<string>();
+  for (const line of output.split('\n')) {
+    const text = line.trim();
+    if (text.toLowerCase().includes('error')) found.add(text.slice(0, MAX_ERROR_LINE_CHARS));
+    if (found.size >= MAX_ERROR_LINES) break;
+  }
+  return [...found];
+}
+
+/** The text for a failed build: the error lines first (a long message may lose its file name in the tail), then the tail. */
+export function buildFailureText(build: Pick<CommandResult, 'code' | 'stdout' | 'stderr' | 'timedOut'>): string {
+  const output = `${build.stderr}\n${build.stdout}`.trim();
+  const errors = errorLinesOf(output);
+  return [
+    `The build command failed (exit ${String(build.code)}${build.timedOut ? ', timed out' : ''}):`,
+    ...(errors.length === 0 ? [] : ['Error lines:', ...errors, '']),
+    output.slice(-TAIL),
+  ].join('\n');
+}
+
+function putBackLine(paths: string[]): string {
+  const listed = paths.slice(0, MAX_PUT_BACK_LISTED).join(', ');
+  const more = paths.length > MAX_PUT_BACK_LISTED ? ` and ${paths.length - MAX_PUT_BACK_LISTED} more` : '';
+  return `NoReturn put these files back to their original content, because they may not be changed: ${listed}${more}.`;
+}
 
 /** Said in the pull request and in the report for every release that starts from the real new version. */
 export const NEW_VERSION_NOTE =
@@ -62,13 +129,6 @@ async function ensureReleaseWorktree(ctx: NightContext): Promise<string> {
   }
   recordWorktree(ctx, dir);
   return dir;
-}
-
-function issueLines(issues: SonarIssue[]): string {
-  if (issues.length === 0) return 'No open issues could be read.';
-  return issues
-    .map((issue) => `- [${issue.severity}] ${issue.rule} ${issue.component}${issue.line === undefined ? '' : `:${issue.line}`}: ${issue.message}`)
-    .join('\n');
 }
 
 /** One release: Tirion fixes it in a worktree, four executed checks certify it, then it is merged. */
@@ -155,6 +215,31 @@ export class ReleaseRun {
     return git(this.worktree, ['rev-parse', 'HEAD']);
   }
 
+  /**
+   * Runs the target's quick check once, before the first attempt, on the code Tirion starts from. Only a pass is
+   * told to Tirion. A failure never blocks the release, and the answer is saved so no later attempt repeats it.
+   */
+  private async quickCheckFor(): Promise<string | undefined> {
+    const { target } = this.ctx;
+    const command = target.quickCheck;
+    if (command === undefined) return undefined;
+    let state = this.cp().quickCheck;
+    if (state === undefined) {
+      const started = Date.now();
+      const run = await runCommand(command, { cwd: this.worktree, env: scrubbedEnv(this.ctx), timeoutMs: target.commandTimeoutMs });
+      if (!run.timedOut && run.code === 0) {
+        state = 'ready';
+        this.event('quick-check-ready', { command, ms: Date.now() - started });
+      } else {
+        state = 'not-usable';
+        const last = `${run.stderr}\n${run.stdout}`.split('\n').map((line) => line.trim()).filter((line) => line !== '').slice(-5).join('\n');
+        this.event('quick-check-not-usable', { command, timedOut: run.timedOut, exitCode: run.code, lastLines: shortText(last, 600) });
+      }
+      this.patch({ quickCheck: state });
+    }
+    return state === 'ready' ? command : undefined;
+  }
+
   private async solve(feedbackFromTree: string | undefined): Promise<SolveResult> {
     const { target } = this.ctx;
     const cp = this.cp();
@@ -166,50 +251,79 @@ export class ReleaseRun {
     const attempt = cp.attempts + 1;
     this.patch({ attempts: attempt, state: 'solving' });
     const feedback = feedbackFromTree ?? cp.feedback;
+    const earlier = earlierFailures(cp.failures ?? [], feedback);
     let managerText: string;
     try {
-      managerText = parseTaskText(await this.ctx.agents.run('fix-manager', this.job, fixManagerInput(this.spec, attempt, feedback)), this.spec);
+      managerText = parseTaskText(await this.ctx.agents.run('fix-manager', this.job, fixManagerInput(this.spec, attempt, feedback, earlier)), this.spec);
     } catch (error) {
       this.event('fix-manager-unavailable', { error: shortText(String(error), 200) });
       managerText = `${this.spec.title}: ${this.spec.goal}`;
     }
-    const task = buildTirionTask({ spec: this.spec, managerText, allowedPaths: target.allowedPaths, feedback, context: this.info });
-    const seconds = target.tirion.timeoutSeconds;
-    let run: CommandResult;
-    for (let waits = 0; ; waits += 1) {
-      this.event('tirion-start', { attempt, wait: waits });
-      run = await runCommand(target.tirion.command, {
-        args: [...target.tirion.args, '--prompt', task, '--timeout', String(seconds), '--format', 'result-json', '--prompt-permission-mode', 'fail-on-ask'],
-        cwd: this.worktree,
-        env: scrubbedEnv(this.ctx),
-        timeoutMs: (seconds + 120) * 1000,
-      });
-      const output = `${run.stderr} ${run.stdout}`.slice(-2000);
-      // A usage limit or a lost connection is not the work's failure: the attempt is not counted.
-      if (run.timedOut || run.code === 0 || !isTransientText(output)) break;
-      const reason = shortText(output.slice(-300), 200);
-      this.patch({ attempts: attempt - 1, state: 'idle' });
-      if (waits >= target.usageLimit.maxWaits) {
-        this.event('tirion-gave-up', { attempt, reason });
-        throw new RetryableError(`Tirion kept losing its connection or hitting a usage limit: ${reason}`);
-      }
-      const waitMs = growingWait(target.usageLimit.waitMs, waits);
-      this.event('tirion-interrupted', { attempt, waitMs, reason });
-      await this.ctx.sleep(waitMs);
-      this.patch({ attempts: attempt, state: 'solving' });
-    }
-    const tirionOk = !run.timedOut && run.code === 0;
-    const note = run.timedOut ? 'Tirion timed out.' : `Tirion exited with code ${String(run.code)}: ${shortText(`${run.stderr} ${run.stdout}`.slice(-400), 300)}`;
+    const quickCheck = await this.quickCheckFor();
+    const task = buildTirionTask({
+      spec: this.spec,
+      managerText,
+      allowedPaths: target.allowedPaths,
+      feedback,
+      earlierFailures: earlier,
+      build: target.build,
+      ...(quickCheck === undefined ? {} : { quickCheck }),
+      context: this.info,
+    });
+    const result = await this.runTirion(attempt, task);
+    const tirionOk = result.status === 'finished';
+    const note = result.reason;
     this.event('tirion-end', { attempt, ok: tirionOk, note: tirionOk ? undefined : note });
     // Every attempt is one commit on top of the release's base, so the merge is one clean commit.
     if (cp.baseSha !== undefined) await git(this.worktree, ['reset', '--soft', cp.baseSha]);
     const sha = await commitAll(this.worktree, `noreturn: ${this.spec.title}`);
-    this.patch({ state: 'solved', solvedSha: sha, tirionOk, tirionNote: tirionOk ? '' : note });
+    this.patch({ state: 'solved', solvedSha: sha, tirionOk, tirionNote: tirionOk ? '' : note, tirionUnfinished: result.status === 'unfinished' });
     return { output: { attempt, sha } };
   }
 
+  /**
+   * Runs Tirion. A cut-off answer is an interruption, not a failed attempt: it is not counted, the run waits
+   * (a usage limit long, a lost connection short) and starts again, told that earlier work may be in the folder.
+   */
+  private async runTirion(attempt: number, task: string): Promise<TirionResult> {
+    const { target } = this.ctx;
+    const seconds = target.tirion.timeoutSeconds;
+    for (let waits = 0; ; waits += 1) {
+      this.event('tirion-start', { attempt, wait: waits });
+      const run = await runCommand(target.tirion.command, {
+        args: [
+          ...target.tirion.args,
+          '--prompt',
+          waits === 0 ? task : `${task}\n\n${CUT_OFF_NOTE}`,
+          '--timeout',
+          String(seconds),
+          '--format',
+          'result-json',
+          '--prompt-permission-mode',
+          'fail-on-ask',
+        ],
+        cwd: this.worktree,
+        env: scrubbedEnv(this.ctx),
+        timeoutMs: (seconds + 120) * 1000,
+      });
+      const result = run.timedOut ? TIMED_OUT : readTirionResult(run.code, run.stdout, run.stderr);
+      if (result.status !== 'interrupted') return result;
+      this.patch({ attempts: attempt - 1, state: 'idle' });
+      if (waits >= target.usageLimit.maxWaits) {
+        this.event('tirion-gave-up', { attempt, kind: result.kind, reason: result.reason });
+        throw new RetryableError(`Tirion kept losing its connection or hitting a usage limit: ${result.reason}`);
+      }
+      const waitMs = result.kind === 'usage-limit' ? growingWait(target.usageLimit.waitMs, waits) : connectionWait(waits);
+      this.event('tirion-interrupted', { attempt, kind: result.kind, waitMs, reason: result.reason });
+      await this.ctx.sleep(waitMs);
+      this.patch({ attempts: attempt, state: 'solving' });
+    }
+  }
+
   private fail(evidence: string): CertifyResult {
-    this.patch({ state: 'failed', feedback: evidence });
+    const cp = this.cp();
+    const known = cp.failures ?? (cp.feedback === undefined ? [] : [cp.feedback]);
+    this.patch({ state: 'failed', feedback: evidence, failures: rememberFailure(known, evidence) });
     this.event('certify-failed', { evidence: shortText(evidence, 600) });
     return { verdict: 'fail', evidence, certificateKind: 'execute' };
   }
@@ -223,23 +337,27 @@ export class ReleaseRun {
     if (previousSha === undefined || baseSha === undefined || solvedSha === undefined || branch === undefined) {
       return this.fail('The release has no commit to check.');
     }
-    if (cp.tirionOk === false) return this.fail(`Tirion did not finish. ${cp.tirionNote ?? ''}`);
+    // An unfinished run (Tirion ended its own turn) is judged by the same checks as a finished one.
+    const unfinished = cp.tirionOk === false && cp.tirionUnfinished === true;
+    if (cp.tirionOk === false && !unfinished) return this.fail(`Tirion did not finish. ${cp.tirionNote ?? ''}`);
+    const ownReason = unfinished ? `Tirion did not finish its own work (${cp.tirionNote ?? ''}). The executed checks decide.` : undefined;
 
-    // a. only allowed paths changed
-    const changed = await changedPaths(this.worktree, baseSha, solvedSha);
+    // a. only allowed paths changed; a path that is not allowed is put back, and the corrected commit goes on
+    const paths = await this.checkPaths(baseSha, solvedSha);
+    const { changed, sha } = paths;
+    const fail = (text: string): CertifyResult =>
+      this.fail([paths.putBackLine, ownReason, text].filter((line) => line !== undefined).join('\n'));
+    if (paths.failure !== undefined) return fail(paths.failure);
     // A "new" release may need no change at all: the real new version can already work with the release before it.
-    if (changed.length === 0 && this.spec.startFrom !== 'new') return this.fail('No file was changed. The release needs a code change.');
-    const bad = pathViolations(changed, target.allowedPaths);
-    if (bad.length > 0) {
-      return this.fail(`These changed paths are not allowed. Revert them:\n${bad.map((v) => `- ${v.path} ${v.reason}`).join('\n')}`);
-    }
+    // An unfinished run that changed nothing has nothing for the checks to judge.
+    if (changed.length === 0 && (unfinished || this.spec.startFrom !== 'new')) return fail('No file was changed. The release needs a code change.');
     this.event('certify-paths-ok', { changed });
+    if (unfinished) this.event('tirion-unfinished', { reason: cp.tirionNote, changed });
 
     // b. the build passes
     const build = await runCommand(target.build, { cwd: this.worktree, env: scrubbedEnv(this.ctx), timeoutMs: target.commandTimeoutMs });
     if (build.timedOut || build.code !== 0) {
-      const tail = `${build.stderr}\n${build.stdout}`.trim().slice(-TAIL);
-      return this.fail(`The build command failed (exit ${String(build.code)}${build.timedOut ? ', timed out' : ''}):\n${tail}`);
+      return fail(buildFailureText(build));
     }
     this.event('certify-build-ok');
 
@@ -247,7 +365,7 @@ export class ReleaseRun {
     const previous = await ensureCheckout(this.ctx, previousSha);
     const check = await runPairCheck(this.ctx, `r${this.index}-a${cp.attempts}`, previous, this.worktree);
     if (check.exitCode !== 0 || check.result.answer !== 'no-break-found') {
-      return this.fail(`noreturn check between the previous release and this one did not say no-break-found (exit ${check.exitCode}):\n${check.lines.join('\n').slice(0, TAIL)}`);
+      return fail(checkFailureText(check));
     }
     this.event('certify-check-ok', { answer: check.result.answer });
 
@@ -259,13 +377,40 @@ export class ReleaseRun {
       return { verdict: 'pass', evidence: 'paths, build and check passed; Tirion changed nothing', certificateKind: 'execute' };
     }
     if (!target.publish) {
-      this.event('waiting-for-sonarqube', { branch, sha: solvedSha });
+      this.event('waiting-for-sonarqube', { branch, sha });
       throw new WaitingForSonarError('Waiting for SonarQube: publish is off, so nothing was pushed and nothing is merged.');
     }
-    const failure = await this.gate(branch, solvedSha, previousSha, baseSha);
-    if (failure !== undefined) return this.fail(failure);
+    const failure = await this.gate(branch, sha, previousSha, baseSha);
+    if (failure !== undefined) return fail(failure);
     this.patch({ state: 'passed', feedback: undefined });
-    return { verdict: 'pass', evidence: 'paths, build, check and SonarQube gate all passed', certificateKind: 'execute' };
+    const evidence = 'paths, build, check and SonarQube gate all passed';
+    return { verdict: 'pass', evidence: unfinished ? `${evidence}; Tirion itself did not finish its own turn` : evidence, certificateKind: 'execute' };
+  }
+
+  /** Looks at the paths of the attempt's commit. Paths that are not allowed are put back and the single commit is made again. */
+  private async checkPaths(baseSha: string, solvedSha: string): Promise<PathCheck> {
+    const { allowedPaths } = this.ctx.target;
+    let sha = solvedSha;
+    let changed = await changedPaths(this.worktree, baseSha, sha);
+    let bad = pathViolations(changed, allowedPaths);
+    let line: string | undefined;
+    if (bad.length > 0) {
+      const paths = bad.map((violation) => violation.path);
+      sha = await putPathsBack(this.worktree, baseSha, paths, `noreturn: ${this.spec.title}`);
+      this.patch({ solvedSha: sha });
+      this.event('paths-put-back', { paths });
+      line = putBackLine(paths);
+      changed = await changedPaths(this.worktree, baseSha, sha);
+      bad = pathViolations(changed, allowedPaths);
+    }
+    const failure = bad.length === 0 ? undefined : `These changed paths are not allowed. Revert them:\n${bad.map((v) => `- ${v.path} ${v.reason}`).join('\n')}`;
+    return { sha, changed, ...(line === undefined ? {} : { putBackLine: line }), ...(failure === undefined ? {} : { failure }) };
+  }
+
+  /** Nothing outside the allowed paths may reach a push, whatever happened before. */
+  private async assertOnlyAllowedPaths(baseSha: string, sha: string): Promise<void> {
+    const bad = pathViolations(await changedPaths(this.worktree, baseSha, sha), this.ctx.target.allowedPaths);
+    if (bad.length > 0) throw new CouldNotTestError(`Refusing to push: the commit still changes paths that are not allowed: ${bad.map((v) => v.path).join(', ')}`);
   }
 
   /** Pushes a branch of ours. It is rewritten per attempt, so it is pushed with a lease on what we saw. */
@@ -281,6 +426,7 @@ export class ReleaseRun {
   /** Returns the failure text, or undefined when the gate is OK. */
   private async gate(branch: string, sha: string, previousSha: string, baseSha: string): Promise<string | undefined> {
     const { target, prs, sonar } = this.ctx;
+    await this.assertOnlyAllowedPaths(baseSha, sha);
     // The pull request is opened against a branch that must exist on the remote. For a "new" release it is
     // the merge commit, pushed as `<branchPrefix>/r<N>-base`, so SonarQube judges exactly what Tirion wrote.
     const isNew = this.spec.startFrom === 'new';
@@ -301,13 +447,13 @@ export class ReleaseRun {
     }
     this.patch({ pullRequest: pr.number });
     const result = await sonar.gate({ pullRequest: pr.number, branch, sha });
-    this.event('sonar-gate', { status: result.status, detail: result.detail });
+    this.event('sonar-gate', { status: result.status, detail: result.detail, conditions: result.conditions });
     if (result.passed) return undefined;
     if (result.status !== 'ERROR' && result.status !== 'WARN') {
       throw new GateUnavailableError(`SonarQube gave no usable answer (${result.status}): ${result.detail}`);
     }
     const issues = await sonar.openIssues({ pullRequest: pr.number, branch, sha });
-    return `The SonarQube quality gate is ${result.status} for the pull request. Open issues:\n${issueLines(issues)}`;
+    return gateFailureText(result, issues);
   }
 
   private async merge(): Promise<string> {

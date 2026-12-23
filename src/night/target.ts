@@ -43,6 +43,8 @@ export interface Target {
   remote: string;
   prepare: string;
   build: string;
+  /** Optional. A quick check Tirion may run on its own work, from the root of the checkout. It never accepts a release. */
+  quickCheck?: string;
   allowedPaths: string[];
   checkConfig: string;
   mapPaths: string[];
@@ -91,7 +93,7 @@ export function branchPrefixOf(target: Target, name: string): string {
 }
 
 const TOP_KEYS = [
-  'repo', 'oldRef', 'newRef', 'releaseBranch', 'remote', 'prepare', 'build', 'allowedPaths', 'check',
+  'repo', 'oldRef', 'newRef', 'releaseBranch', 'remote', 'prepare', 'build', 'quickCheck', 'allowedPaths', 'check',
   'map', 'tirion', 'gh', 'provider', 'sonar', 'publish', 'maxAttempts', 'maxReleases', 'usageLimit',
   'commandTimeoutMs', 'retry', 'blockedRetries', 'cleanup', 'minFreeGb', 'branchPrefix', 'freeSpacePath',
 ];
@@ -239,6 +241,7 @@ export function parseTarget(raw: unknown, baseDir: string): Target {
     cleanup: root.cleanup === undefined ? '' : str('cleanup'),
     minFreeGb: readInt(root, 'minFreeGb', 'target', issues, { min: 0, max: 1_000_000, fallback: 0 }) ?? 0,
   };
+  if (root.quickCheck !== undefined) target.quickCheck = str('quickCheck');
   if (root.branchPrefix !== undefined) {
     const prefix = trimEndChar(str('branchPrefix'), '/');
     if (prefix === '' || !BRANCH.test(prefix) || prefix.includes('..') || prefix.includes('//')) {
