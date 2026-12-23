@@ -50,3 +50,14 @@ This shows what a direct upgrade would have done to the old version. It gives th
 failed, the error, and the **point of no return**: after it, going back no longer works.
 
 The page shows one break as an example. Other upgrades may have broken too.
+
+## Not checked
+
+This is what the report cannot promise:
+
+- Anything outside the configured requests, the Mapper's kept proposals and the must-hold checks.
+- Concurrent traffic, load and timing.
+- The real production data and the real deployment steps.
+- Releases were tried one at a time against the lab database, not against production.
+
+Read this before you release.
