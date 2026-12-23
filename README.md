@@ -80,9 +80,11 @@ Future AGI's agent framework. Tirion is the only one that writes code.
 
 ## The morning report
 
-A run ends with one page, `report.html`: what was fixed, what went wrong and when, what would have
-happened without the fix, what you need to do, and what was *not* checked. It is one file without
-outside links, so you can open it anywhere or send it to someone.
+A run ends with one page, `report.html`. It shows what was fixed, what went wrong and when, and what
+would have happened without the fix. It also shows what you need to do and what was *not* checked.
+It is one file without outside links. You can open it anywhere or send it to someone.
+
+[How to read the report](docs/reading-the-report.md)
 
 - `--open` shows it in your browser when the run ends.
 - `noreturn report --state <folder>` makes it again from any older run.
