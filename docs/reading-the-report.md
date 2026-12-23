@@ -16,3 +16,8 @@ Under this line is your task list. In the example:
    The SonarQube gate did not judge that code.
 3. Free some disk space and start NoReturn again with the same state folder. Five upgrades
    were not started. Finished work is not repeated.
+
+## The headline
+
+The big sentence at the top is the result of the whole run. The line above it shows the date,
+the start and end time, and how long the run took.
