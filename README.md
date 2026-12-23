@@ -38,7 +38,7 @@ Then we gave it ten upgrades and left it alone. This is one run, from one start,
 
 **What went wrong.** The last five upgrades were not started, because the laptop had only 1.7 GB of
 disk space left and each upgrade needs 3 GB. NoReturn stopped there instead of failing halfway.
-Tirion's connection dropped three times, and it stopped too early twice. The build failed twice, and
+Tirion's connection dropped three times. Tirion also stopped too early twice. The build failed twice.
 SonarQube refused one fix because 4% of its code was repeated (the limit is 3%). All of these were
 tried again and solved. NoReturn's own check also refused the written summary four times. That was a
 bug in our check, and it is fixed now.
