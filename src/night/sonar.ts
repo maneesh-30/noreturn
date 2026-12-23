@@ -6,11 +6,29 @@ import type { FakeSonarSettings, SonarCloudSettings, SonarSettings } from './tar
 
 export type GateStatus = 'OK' | 'WARN' | 'ERROR' | 'NONE' | 'TIMEOUT' | 'FETCH_ERROR';
 
+/** One quality gate condition that is not OK, as SonarQube reports it. */
+export interface GateCondition {
+  status: string;
+  metricKey: string;
+  comparator: string;
+  errorThreshold: string;
+  actualValue: string;
+}
+
+export interface DuplicatedFile {
+  path: string;
+  lines: number;
+}
+
 export interface GateResult {
   status: GateStatus;
   /** True only for status OK. */
   passed: boolean;
   detail: string;
+  /** The conditions that are not OK. Set only when the gate failed. */
+  conditions?: GateCondition[];
+  /** Files with new duplicated lines, when a failed condition is about new duplication. */
+  duplicatedFiles?: DuplicatedFile[];
 }
 
 export interface SonarIssue {
@@ -49,8 +67,83 @@ export interface SonarCloudOptions {
 }
 
 const ISSUE_TRIES = 3;
+const MAX_DUPLICATED_FILES = 20;
+const DUPLICATION_PREFIX = 'new_duplicated';
 
 const text = (value: unknown): string => (typeof value === 'string' ? value : '');
+const scalar = (value: unknown): string => (typeof value === 'string' || typeof value === 'number' ? String(value) : '');
+
+/** `projectStatus.conditions[]` without the ones that are OK. */
+function failedConditions(project: Record<string, unknown>): GateCondition[] {
+  const list: unknown = project.conditions;
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter(isRecord)
+    .filter((item) => item.status !== 'OK')
+    .map((item) => ({
+      status: text(item.status),
+      metricKey: text(item.metricKey),
+      comparator: text(item.comparator),
+      errorThreshold: scalar(item.errorThreshold),
+      actualValue: scalar(item.actualValue),
+    }));
+}
+
+/** The value of a measure of the pull request: `periods[].value`, or the older `period.value`. */
+function measureValue(measure: Record<string, unknown>): number {
+  const periods: unknown = measure.periods;
+  const first: unknown = Array.isArray(periods) ? (periods as unknown[])[0] : measure.period;
+  const value = isRecord(first) ? Number(first.value) : Number.NaN;
+  return Number.isFinite(value) ? value : 0;
+}
+
+function duplicatedLines(component: Record<string, unknown>): number {
+  const measures: unknown = component.measures;
+  if (!Array.isArray(measures)) return 0;
+  const wanted = (measures as unknown[]).filter(isRecord).find((item) => item.metric === 'new_duplicated_lines');
+  return wanted === undefined ? 0 : measureValue(wanted);
+}
+
+/** The files of a `component_tree` answer whose new duplicated lines are above 0, most first, at most 20. */
+function duplicatedFilesOf(body: unknown): DuplicatedFile[] {
+  const list: unknown = isRecord(body) ? body.components : undefined;
+  if (!Array.isArray(list)) return [];
+  return (list as unknown[])
+    .filter(isRecord)
+    .map((item) => ({ path: text(item.path), lines: duplicatedLines(item) }))
+    .filter((file) => file.path !== '' && file.lines > 0)
+    .sort((a, b) => b.lines - a.lines)
+    .slice(0, MAX_DUPLICATED_FILES);
+}
+
+const isDuplication = (conditions: GateCondition[]): boolean => conditions.some((item) => item.metricKey.startsWith(DUPLICATION_PREFIX));
+
+const COMPARATOR_WORDS: Record<string, string> = { GT: 'fails when above', LT: 'fails when below', EQ: 'fails when equal', NE: 'fails when different' };
+
+function conditionLine(item: GateCondition): string {
+  const rule = COMPARATOR_WORDS[item.comparator];
+  return `- ${item.metricKey}: actual ${item.actualValue}, limit ${item.errorThreshold}${rule === undefined ? '' : ` (${rule})`}`;
+}
+
+function issueLines(issues: SonarIssue[], hasConditions: boolean): string {
+  if (issues.length === 0) return hasConditions ? 'No open issue was read; the failed conditions above are the reason.' : 'No open issues could be read.';
+  return issues
+    .map((issue) => `- [${issue.severity}] ${issue.rule} ${issue.component}${issue.line === undefined ? '' : `:${issue.line}`}: ${issue.message}`)
+    .join('\n');
+}
+
+/** What Tirion is told when the gate failed: each failed condition, the files with new duplication, the open issues. */
+export function gateFailureText(result: GateResult, issues: SonarIssue[]): string {
+  const conditions = result.conditions ?? [];
+  const files = result.duplicatedFiles ?? [];
+  return [
+    `The SonarQube quality gate is ${result.status} for the pull request.`,
+    ...(conditions.length === 0 ? [] : ['Failed conditions:', ...conditions.map(conditionLine)]),
+    ...(files.length === 0 ? [] : ['Files with new duplicated lines:', ...files.map((file) => `- ${file.path} (${file.lines} new duplicated lines)`)]),
+    'Open issues:',
+    issueLines(issues, conditions.length > 0),
+  ].join('\n');
+}
 
 export function createSonarCloudGate(settings: SonarCloudSettings, options: SonarCloudOptions = {}): SonarGate {
   const fetchFn: FetchFn = options.fetchFn ?? ((url, init) => fetch(url, init));
@@ -62,6 +155,23 @@ export function createSonarCloudGate(settings: SonarCloudSettings, options: Sona
     const headers: Record<string, string> = { accept: 'application/json' };
     if (token !== undefined && token !== '') headers.authorization = `Bearer ${token}`;
     return fetchFn(`${settings.baseUrl}${pathAndQuery}`, { headers, signal: AbortSignal.timeout(30_000) });
+  }
+
+  /** The files with new duplicated lines. When the request fails the gate's answer is used without them. */
+  async function readDuplicatedFiles(pr: PullRequestRef): Promise<DuplicatedFile[]> {
+    const query = new URLSearchParams({
+      component: settings.projectKey,
+      pullRequest: String(pr.pullRequest),
+      metricKeys: 'new_duplicated_lines',
+      qualifiers: 'FIL',
+      ps: '100',
+    });
+    try {
+      const response = await get(`/api/measures/component_tree?${query.toString()}`);
+      return response.ok ? duplicatedFilesOf(await response.json()) : [];
+    } catch {
+      return [];
+    }
   }
 
   type Step = { done: GateResult } | { done?: undefined; failed: boolean; note: string };
@@ -92,6 +202,7 @@ export function createSonarCloudGate(settings: SonarCloudSettings, options: Sona
     }
     // 2. The gate of that analysis.
     let status: string;
+    let conditions: GateCondition[];
     try {
       const query = new URLSearchParams({ projectKey: settings.projectKey, pullRequest: String(pr.pullRequest) });
       const response = await get(`/api/qualitygates/project_status?${query.toString()}`);
@@ -99,12 +210,22 @@ export function createSonarCloudGate(settings: SonarCloudSettings, options: Sona
       const body = await response.json();
       const project = isRecord(body) && isRecord(body.projectStatus) ? body.projectStatus : {};
       status = typeof project.status === 'string' ? project.status : 'NONE';
+      conditions = failedConditions(project);
     } catch (error) {
       return unreadable(error);
     }
     if (status === 'OK') return { done: { status: 'OK', passed: true, detail: `The quality gate is OK for commit ${pr.sha.slice(0, 10)}.` } };
     if (status === 'ERROR' || status === 'WARN') {
-      return { done: { status, passed: false, detail: `The quality gate is ${status}.` } };
+      const duplicated = isDuplication(conditions) ? await readDuplicatedFiles(pr) : [];
+      return {
+        done: {
+          status,
+          passed: false,
+          detail: `The quality gate is ${status}.`,
+          ...(conditions.length === 0 ? {} : { conditions }),
+          ...(duplicated.length === 0 ? {} : { duplicatedFiles: duplicated }),
+        },
+      };
     }
     return { failed: false, note: `the gate status is ${status}` };
   }
@@ -161,16 +282,21 @@ export function createSonarCloudGate(settings: SonarCloudSettings, options: Sona
   };
 }
 
-/** For tests: `{ "statuses": ["ERROR", "OK"], "issues": [...] }`. The last status repeats. */
+/** For tests: `{ "statuses": ["ERROR", "OK"], "issues": [...], "conditions": [...] }`. The last status repeats. */
 export function createFakeSonarGate(settings: FakeSonarSettings): SonarGate {
-  const script = JSON.parse(readFileSync(settings.script, 'utf8')) as { statuses?: GateStatus[]; issues?: SonarIssue[] };
+  const script = JSON.parse(readFileSync(settings.script, 'utf8')) as {
+    statuses?: GateStatus[];
+    issues?: SonarIssue[];
+    conditions?: GateCondition[];
+  };
   const statuses = script.statuses ?? ['OK'];
   let calls = 0;
   return {
     gate() {
       const status = statuses[Math.min(calls, statuses.length - 1)] ?? 'NONE';
       calls += 1;
-      return Promise.resolve({ status, passed: status === 'OK', detail: `fake gate ${status}` });
+      const conditions = status === 'OK' || script.conditions === undefined ? {} : { conditions: script.conditions };
+      return Promise.resolve({ status, passed: status === 'OK', detail: `fake gate ${status}`, ...conditions });
     },
     openIssues() {
       return Promise.resolve(script.issues ?? []);
