@@ -21,3 +21,20 @@ Under this line is your task list. In the example:
 
 The big sentence at the top is the result of the whole run. The line above it shows the date,
 the start and end time, and how long the run took.
+
+## The board
+
+The board has one row for each upgrade that started. Upgrades that were not started for the same
+reason share one row.
+
+- **READY**: the upgrade broke something, NoReturn fixed it, and it is ready for your review.
+  **READY does not mean released.** "Merged" means merged into the release branch of the run,
+  not into your live app.
+- **NO BREAK**: nothing broke in the tests that were run. It is not a promise.
+- **NOT STARTED**: NoReturn did not work on this upgrade. The row says why when the run recorded
+  a reason.
+
+You may also see **NEEDS YOU** or **NOT FINISHED**. NEEDS YOU means a person has to act.
+NOT FINISHED means the work on that upgrade has not ended.
+
+The **pull request numbers** are links to the small releases of that upgrade.
