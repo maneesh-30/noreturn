@@ -183,6 +183,14 @@ describe('the quick check setting', () => {
     for (const bad of ['', '  ', 5, null]) assert.throws(() => parseTarget({ ...base, quickCheck: bad }, '/base'), /quickCheck must be a non-empty string/);
   });
 
+  it('the task always keeps commands short and says not to run the build, with or without a quick check', () => {
+    for (const task of [buildTirionTask(parts), buildTirionTask({ ...parts, quickCheck: 'npm run typecheck' }), buildTirionTask({ ...parts, build: undefined })]) {
+      assert.match(task, /No single command may run longer than 90 seconds\. Start anything that could be slow with `timeout 90`\. A longer silence ends the session\./);
+      assert.match(task, /Never run several slow checks in one command\./);
+      assert.match(task, /Do not run the build command\. It takes several minutes, and NoReturn runs it for you after you finish\./);
+    }
+  });
+
   it('is named in the task only when it is given, and the text is as before without it', () => {
     const without = buildTirionTask(parts);
     assert.doesNotMatch(without, /only check to run/);
