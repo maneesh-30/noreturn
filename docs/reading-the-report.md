@@ -43,3 +43,10 @@ The **pull request numbers** are links to the small releases of that upgrade.
 
 This list shows what went wrong during the run, in order, and how each problem ended. The heading
 tells you if all were solved. A long list with "all solved" leaves you nothing to fix there.
+
+## The morning you didn't have
+
+This shows what a direct upgrade would have done to the old version. It gives the request that
+failed, the error, and the **point of no return**: after it, going back no longer works.
+
+The page shows one break as an example. Other upgrades may have broken too.
