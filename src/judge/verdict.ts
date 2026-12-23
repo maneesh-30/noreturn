@@ -45,4 +45,8 @@ export interface Verdict {
   pointOfNoReturn?: PointOfNoReturn;
   tested: string[];
   notTested: string[];
+  /** Clear lines for the person reading the result. */
+  warnings: string[];
+  /** Set when the check could not be completed (a required action was only answered with 429). Never a pass. */
+  incomplete?: string;
 }

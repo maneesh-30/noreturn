@@ -1,4 +1,5 @@
 import type { RunData } from '../types.ts';
+import { describeRateLimited } from './rate-limit.ts';
 
 /** Plain statements about what was run, and what was not. Never a claim of safety. */
 export function describeTested(data: RunData): string[] {
@@ -23,5 +24,6 @@ export function describeNotTested(data: RunData): string[] {
     'Concurrent requests, load, timing and background jobs.',
     'Data other than the seed values and what the actions wrote.',
     ...data.notes,
+    ...describeRateLimited(data.requests),
   ];
 }

@@ -1,5 +1,6 @@
 import type { CheckRecord, RequestRecord, RunData, StageKind } from '../types.ts';
 import { describeNotTested, describeTested } from './coverage.ts';
+import { isRateLimited, rateLimitedRequests, rateLimitWarning, RATE_LIMIT_REASON } from './rate-limit.ts';
 import type { Finding, OrdinaryBug, Phase, PointOfNoReturn, Verdict } from './verdict.ts';
 
 const ALONE: readonly StageKind[] = ['old-alone', 'new-alone'];
@@ -46,7 +47,8 @@ function checkFinding(check: CheckRecord): Finding {
 function collectOrdinaryBugs(data: RunData, baseline: Map<string, RequestRecord>): OrdinaryBug[] {
   const bugs: OrdinaryBug[] = [];
   for (const request of baseline.values()) {
-    if (request.ok) continue;
+    // A 429 is the app's own limit: not tested, so not a bug either.
+    if (request.ok || isRateLimited(request)) continue;
     const bug: OrdinaryBug = {
       type: 'action',
       name: request.action,
@@ -73,7 +75,7 @@ function collectOrdinaryBugs(data: RunData, baseline: Map<string, RequestRecord>
 function collectFindings(data: RunData, baseline: Map<string, RequestRecord>): Finding[] {
   const findings: Finding[] = [];
   for (const request of data.requests) {
-    if (isAlone(request.stageKind) || request.ok) continue;
+    if (isAlone(request.stageKind) || request.ok || isRateLimited(request)) continue;
     // A version that started alone but not here is a finding itself; an action needs a passing baseline.
     if (request.role !== 'start' && baseline.get(requestKey(request))?.ok !== true) continue;
     findings.push(requestFinding(request));
@@ -125,6 +127,12 @@ function summarize(answer: Verdict['answer'], findings: Finding[], pnr: PointOfN
   return 'No break found by the requests and checks that were run. Nothing was claimed beyond that; see what was not tested.';
 }
 
+/** Said when no break was found but some requests were answered with 429: a limit is never a green answer. */
+function incompleteText(data: RunData): string {
+  const names = [...new Set(rateLimitedRequests(data.requests).map((request) => request.action))];
+  return `The check could not be completed: ${names.join(', ')} ${names.length === 1 ? 'was' : 'were'} answered with 429 (${RATE_LIMIT_REASON}) and so not tested. No break was found in what was tested, but that is not a pass.`;
+}
+
 /** Decides the answer from recorded runs. Plain rules, no AI. */
 export function judge(data: RunData): Verdict {
   const baseline = new Map<string, RequestRecord>();
@@ -147,7 +155,15 @@ export function judge(data: RunData): Verdict {
     ordinaryBugs,
     tested: describeTested(data),
     notTested: describeNotTested(data),
+    warnings: [],
   };
+  const warning = rateLimitWarning(data.requests);
+  if (warning !== undefined) verdict.warnings.push(warning);
+  // Real failures are reported as they are. Only a green answer is held back by a limit.
+  if (answer === 'no-break-found' && warning !== undefined) {
+    verdict.incomplete = incompleteText(data);
+    verdict.summary = verdict.incomplete;
+  }
   if (pointOfNoReturn !== undefined) verdict.pointOfNoReturn = pointOfNoReturn;
   return verdict;
 }

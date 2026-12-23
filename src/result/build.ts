@@ -30,7 +30,7 @@ export interface ResultFile {
 }
 
 export function exitCodeFor(verdict: Verdict | undefined): ExitCode {
-  if (verdict === undefined) return 2;
+  if (verdict === undefined || verdict.incomplete !== undefined) return 2;
   return verdict.answer === 'no-break-found' ? 0 : 1;
 }
 
@@ -47,21 +47,22 @@ export function buildResult(input: {
     tool: 'noreturn',
     schemaVersion: 1,
     generatedAt: input.now.toISOString(),
-    outcome: verdict === undefined ? 'could-not-test' : 'tested',
+    outcome: verdict === undefined || verdict.incomplete !== undefined ? 'could-not-test' : 'tested',
     exitCode: exitCodeFor(verdict),
-    answer: verdict?.answer ?? null,
+    answer: verdict === undefined || verdict.incomplete !== undefined ? null : verdict.answer,
     summary: verdict?.summary ?? 'Could not test. This is not a pass: no answer was given.',
     findings: verdict?.findings ?? [],
     ordinaryBugs: verdict?.ordinaryBugs ?? [],
     tested: verdict?.tested ?? [],
     notTested: verdict?.notTested ?? ['Everything: the lab stopped before it could give an answer.'],
-    warnings: input.warnings,
+    warnings: [...input.warnings, ...(verdict?.warnings ?? [])],
     stages: data.stages,
     requests: data.requests,
     checks: data.checks,
     seedKeys: data.seedKeys,
   };
   if (failure !== undefined) result.error = failure;
+  else if (verdict?.incomplete !== undefined) result.error = verdict.incomplete;
   if (verdict?.pointOfNoReturn !== undefined) result.pointOfNoReturn = verdict.pointOfNoReturn;
   return result;
 }

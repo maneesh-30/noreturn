@@ -3,6 +3,8 @@ import { parseConfig } from '../config/parse.ts';
 import { ConfigError } from '../errors.ts';
 import { dataBlock, extractJson, isRecord } from './json.ts';
 import type { Mapped } from './check-runner.ts';
+import { rateLimitedRequests, RATE_LIMIT_REASON } from '../judge/rate-limit.ts';
+import type { ResultFile } from '../result/build.ts';
 
 const MAX_PROPOSALS = 10;
 const PLACEHOLDER = /\{\{\s*([A-Za-z0-9_]+)\s*\}\}/g;
@@ -51,6 +53,12 @@ function nameOf(value: unknown): string {
   return isRecord(value) && typeof value.name === 'string' ? value.name : '(no name)';
 }
 
+/** `POST /sign-up`: what makes two actions the same request. Undefined when the action has no method or path. */
+export function requestKeyOf(action: unknown): string | undefined {
+  if (!isRecord(action) || typeof action.method !== 'string' || typeof action.path !== 'string') return undefined;
+  return `${action.method.trim().toUpperCase()} ${action.path.trim()}`;
+}
+
 /**
  * Keeps a proposal only when the config parser accepts the whole config with it added and its
  * placeholders name real seed values. Whether it passes on a version alone is decided by running it.
@@ -65,7 +73,19 @@ export function validateProposals(
   const rejected: Rejection[] = [];
   const baseActions = Array.isArray(template.actions) ? (template.actions as unknown[]) : [];
   const baseChecks = Array.isArray(template.mustHold) ? (template.mustHold as unknown[]) : [];
+  // An app may limit a request (3 sign-ups per 3 hours): a repeated request would be answered with 429.
+  const known = new Map<string, string>();
+  for (const action of baseActions) {
+    const key = requestKeyOf(action);
+    if (key !== undefined && !known.has(key)) known.set(key, nameOf(action));
+  }
   const attempt = (kind: Rejection['kind'], proposal: unknown): void => {
+    const key = kind === 'action' ? requestKeyOf(proposal) : undefined;
+    const repeated = key === undefined ? undefined : known.get(key);
+    if (key !== undefined && repeated !== undefined) {
+      rejected.push({ kind, name: nameOf(proposal), reason: `it repeats the action "${repeated}" (same method and path: ${key}); a repeated request can meet the app's own rate limit` });
+      return;
+    }
     const missing = unknownPlaceholders(proposal, seedKeys);
     if (missing.length > 0) {
       rejected.push({ kind, name: nameOf(proposal), reason: `uses {{${missing.join('}}, {{')}}} which the seed does not give` });
@@ -92,16 +112,52 @@ export function validateProposals(
       return;
     }
     (kind === 'action' ? accepted.actions : accepted.mustHold).push(proposal);
+    if (key !== undefined) known.set(key, nameOf(proposal));
   };
   for (const proposal of proposals.actions) attempt('action', proposal);
   for (const proposal of proposals.mustHold) attempt('check', proposal);
   return { accepted, rejected };
 }
 
-export function mapperInput(parts: { actionNames: string[]; checkNames: string[]; seedKeys: string[]; stat: string; diff: string }): string {
+/**
+ * After the Mapper's proposals were tried with each version alone: drops the ones that failed, and the ones
+ * that met the app's own rate limit (a 429 says nothing about the code). Adds the reasons to `rejected`.
+ */
+export function keepTried(
+  proposals: Mapped,
+  result: Pick<ResultFile, 'ordinaryBugs' | 'requests'>,
+  rejected: Rejection[],
+): Mapped {
+  const failing = new Set(result.ordinaryBugs.map((bug) => bug.name));
+  const limited = new Set(rateLimitedRequests(result.requests).map((request) => request.action));
+  const keep = (kind: Rejection['kind'], list: unknown[]): unknown[] =>
+    list.filter((item) => {
+      const name = nameOf(item);
+      if (kind === 'action' && limited.has(name)) {
+        rejected.push({ kind, name, reason: `${RATE_LIMIT_REASON} when it was tried` });
+        return false;
+      }
+      if (!failing.has(name)) return true;
+      rejected.push({ kind, name, reason: 'it failed when a version ran alone' });
+      return false;
+    });
+  return { actions: keep('action', proposals.actions), mustHold: keep('check', proposals.mustHold) };
+}
+
+export function mapperInput(parts: {
+  actionNames: string[];
+  /** `METHOD path` of every configured action. */
+  actionRequests?: string[];
+  checkNames: string[];
+  seedKeys: string[];
+  stat: string;
+  diff: string;
+}): string {
   return [
     'Propose extra requests and must-hold checks for this old -> new change.',
     `Existing action names: ${JSON.stringify(parts.actionNames)}`,
+    `Existing requests (method and path): ${JSON.stringify(parts.actionRequests ?? [])}`,
+    'Do not propose an action that repeats an existing one (same method and path). The app may limit how often a request is allowed, for example sign-ups, and would answer 429. Such a proposal is thrown away.',
     `Existing check names: ${JSON.stringify(parts.checkNames)}`,
     `seed values you may use as {{name}}: ${JSON.stringify(parts.seedKeys)}`,
     `built in, for requests only: {{${UNIQUE_KEY}}} is a new value in every request`,

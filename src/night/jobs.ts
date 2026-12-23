@@ -6,11 +6,12 @@ import { NO_ADDITIONS, loadTemplate, runPairCheck, saveMapped, type Mapped } fro
 import { stateSub, type NightContext } from './context.ts';
 import { git, isAncestor, resolveCommit } from './git.ts';
 import type { ReleaseContext } from './fix-manager.ts';
-import { mapperInput, parseProposals, validateProposals, type Rejection } from './mapper.ts';
+import { keepTried, mapperInput, parseProposals, requestKeyOf, validateProposals, type Rejection } from './mapper.ts';
 import { PlanError } from './errors.ts';
 import { parsePlan, plannerInput, type ReleaseSpec } from './planner.ts';
 import { acceptReport, fallbackReport, renderReport, reporterInput } from './reporter.ts';
 import { NEW_VERSION_NOTE, ReleaseRun, ensureReleaseBranch, type ReleaseOutcome } from './release.ts';
+import { isRateLimitStop } from '../judge/rate-limit.ts';
 import { describeError, shortText } from '../util/text.ts';
 import { growingWait } from './transient.ts';
 
@@ -98,6 +99,7 @@ async function proposeAndCheck(ctx: NightContext, refs: Refs, dirs: { old: strin
     const checks = Array.isArray(template.mustHold) ? (template.mustHold as { name?: string }[]) : [];
     const input = mapperInput({
       actionNames: actions.map((a) => a.name ?? ''),
+      actionRequests: actions.flatMap((a) => requestKeyOf(a) ?? []),
       checkNames: checks.map((c) => c.name ?? ''),
       seedKeys,
       stat,
@@ -113,21 +115,15 @@ async function proposeAndCheck(ctx: NightContext, refs: Refs, dirs: { old: strin
   let accepted = validation.accepted;
   if (accepted.actions.length + accepted.mustHold.length > 0) {
     const evaluation = await runPairCheck(ctx, 'map-eval', dirs.old, dirs.new, { additions: accepted, aloneOnly: true });
-    if (evaluation.exitCode === 2) {
+    // A run that stopped only because a request met the app's rate limit still says which request it was.
+    if (evaluation.exitCode === 2 && !isRateLimitStop(evaluation.result)) {
       rejected.push({ kind: 'action', name: '(all)', reason: `they could not be tried: ${shortText(evaluation.result.error ?? 'unknown', 200)}` });
       accepted = NO_ADDITIONS;
     } else {
-      const failing = new Set(evaluation.result.ordinaryBugs.map((bug) => bug.name));
-      const keep = (kind: Rejection['kind'], list: unknown[]): unknown[] =>
-        list.filter((item) => {
-          const name = (item as { name: string }).name;
-          if (!failing.has(name)) return true;
-          rejected.push({ kind, name, reason: 'it failed when a version ran alone' });
-          return false;
-        });
-      accepted = { actions: keep('action', accepted.actions), mustHold: keep('check', accepted.mustHold) };
+      accepted = keepTried(accepted, evaluation.result, rejected);
     }
   }
+  for (const item of rejected) ctx.events.append({ job: 'map', agent: 'mapper', event: 'mapper-dropped', result: { ...item } });
   return { accepted, rejected };
 }
 
