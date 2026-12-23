@@ -93,7 +93,8 @@ outside links, so you can open it anywhere or send it to someone.
 ## Try it
 
 You need Linux (or WSL), Node.js 22.18 or newer, git and a PostgreSQL server for tests. For the night
-loop you also need Tirion, the GitHub CLI and Claude Code, each signed in, and a SonarQube Cloud project.
+loop you also need Tirion, the GitHub CLI and Claude Code. Sign in to each one. You also need a
+SonarQube Cloud project.
 
 ```bash
 git clone https://github.com/maneesh-30/noreturn.git
