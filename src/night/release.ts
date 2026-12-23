@@ -53,6 +53,14 @@ const TAIL = 2500;
 const MAX_PUT_BACK_LISTED = 20;
 
 /** Added to the task of a repeated start, after Tirion's answer was cut off. */
+/** A quick check slower than this the second time is not offered: a longer silence ends Tirion's session. For tests: NORETURN_QUICK_CHECK_MAX_MS. */
+const QUICK_CHECK_MAX_MS = 80_000;
+
+function quickCheckLimitMs(): number {
+  const set = Number(process.env.NORETURN_QUICK_CHECK_MAX_MS);
+  return Number.isFinite(set) && set > 0 ? set : QUICK_CHECK_MAX_MS;
+}
+
 const CUT_OFF_NOTE =
   'An earlier run of this same task was cut off. The working folder may already hold part of the work. Look at `git status` and `git diff` first, then continue from there.';
 
@@ -225,19 +233,38 @@ export class ReleaseRun {
     if (command === undefined) return undefined;
     let state = this.cp().quickCheck;
     if (state === undefined) {
-      const started = Date.now();
-      const run = await runCommand(command, { cwd: this.worktree, env: scrubbedEnv(this.ctx), timeoutMs: target.commandTimeoutMs });
-      if (!run.timedOut && run.code === 0) {
-        state = 'ready';
-        this.event('quick-check-ready', { command, ms: Date.now() - started });
-      } else {
-        state = 'not-usable';
-        const last = `${run.stderr}\n${run.stdout}`.split('\n').map((line) => line.trim()).filter((line) => line !== '').slice(-5).join('\n');
-        this.event('quick-check-not-usable', { command, timedOut: run.timedOut, exitCode: run.code, lastLines: shortText(last, 600) });
-      }
+      state = await this.measureQuickCheck(command);
       this.patch({ quickCheck: state });
     }
     return state === 'ready' ? command : undefined;
+  }
+
+  private async timeQuickCheck(command: string): Promise<{ run: CommandResult; ms: number }> {
+    const started = Date.now();
+    const run = await runCommand(command, { cwd: this.worktree, env: scrubbedEnv(this.ctx), timeoutMs: this.ctx.target.commandTimeoutMs });
+    return { run, ms: Date.now() - started };
+  }
+
+  /**
+   * Runs the quick check twice: a check may be slow only once (it saves its result for next time). It is offered only
+   * when both runs pass and the second one is fast enough, because a command that stays silent too long ends Tirion's session.
+   */
+  private async measureQuickCheck(command: string): Promise<'ready' | 'not-usable'> {
+    const passed = (result: { run: CommandResult }): boolean => !result.run.timedOut && result.run.code === 0;
+    const notUsable = (why: string, result: { run: CommandResult; ms: number }): 'not-usable' => {
+      const { run } = result;
+      const last = `${run.stderr}\n${run.stdout}`.split('\n').map((line) => line.trim()).filter((line) => line !== '').slice(-5).join('\n');
+      this.event('quick-check-not-usable', { command, reason: why, timedOut: run.timedOut, exitCode: run.code, ms: result.ms, lastLines: shortText(last, 600) });
+      return 'not-usable';
+    };
+    const first = await this.timeQuickCheck(command);
+    if (!passed(first)) return notUsable('it failed', first);
+    const second = await this.timeQuickCheck(command);
+    if (!passed(second)) return notUsable('it failed the second time', second);
+    const limit = quickCheckLimitMs();
+    if (second.ms > limit) return notUsable(`too slow: ${second.ms} ms the second time, the limit is ${limit} ms`, second);
+    this.event('quick-check-ready', { command, ms: first.ms, secondMs: second.ms });
+    return 'ready';
   }
 
   private async solve(feedbackFromTree: string | undefined): Promise<SolveResult> {
