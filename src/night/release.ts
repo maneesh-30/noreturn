@@ -470,7 +470,9 @@ export class ReleaseRun {
         title: `noreturn: ${this.spec.title}`,
         body: `Release ${this.index} of the NoReturn plan.\n\nGoal: ${this.spec.goal}\n\nUndo: ${this.spec.undo}${isNew ? `\n\n${NEW_VERSION_NOTE}` : ''}`,
       });
-      this.event('pull-request-opened', { number: pr.number });
+      this.event('pull-request-opened', { number: pr.number, url: pr.url });
+    } else if (this.cp().pullRequest !== pr.number) {
+      this.event('pull-request-found', { number: pr.number, url: pr.url });
     }
     this.patch({ pullRequest: pr.number });
     const result = await sonar.gate({ pullRequest: pr.number, branch, sha });

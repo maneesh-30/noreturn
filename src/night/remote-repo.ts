@@ -69,6 +69,13 @@ export function parsePushAddress(address: string): PushRepository | undefined {
   return parseScpLike(text);
 }
 
+/** The same text for targets whose pull requests go to the same repository: `HOST/OWNER/NAME`, or `local:` and the push address of a plain path. */
+export async function repositoryKey(target: Pick<Target, 'repo' | 'remote'>): Promise<string> {
+  const found = await pushRepository(target);
+  if (found.kind === 'hosted') return found.repo;
+  return `local:${await git(target.repo, ['remote', 'get-url', '--push', target.remote])}`;
+}
+
 /** The repository behind the push address of the target's remote. Names the remote, never the address, when it cannot be read. */
 export async function pushRepository(target: Pick<Target, 'repo' | 'remote'>): Promise<PushRepository> {
   const address = await git(target.repo, ['remote', 'get-url', '--push', target.remote]);

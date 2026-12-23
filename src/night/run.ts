@@ -14,6 +14,8 @@ import { HEARTBEAT_MS, Heartbeat } from './heartbeat.ts';
 import { hasBlockedRelease, jobWork, resumeBlockedRelease, runJob, type JobId } from './jobs.ts';
 import { slug } from './json.ts';
 import { planOnly } from './plan-only.ts';
+import { openOrTell, writeReportPage } from './report-files.ts';
+import { sendRunIssues } from './report-issue.ts';
 import { acquireLock, ProcessRegistry } from './processes.ts';
 import { createProvider } from './providers.ts';
 import { createGhPullRequests, type PullRequests } from './pull-requests.ts';
@@ -32,6 +34,8 @@ export interface NightOptions {
   stateRoot?: string;
   /** Print the steps and check tools, sign-ins and free space. Changes nothing. */
   planOnly?: boolean;
+  /** Open `report.html` in the default browser when the run ends. */
+  open?: boolean;
   log: (line: string) => void;
 }
 
@@ -45,6 +49,8 @@ export interface NightDeps {
   freeGb?: (dir: string) => number;
   /** How often a `heartbeat` event is written. Default: 5 minutes. */
   heartbeatMs?: number;
+  /** Opens a file in the browser; true when it worked. Default: the system's own opener. */
+  openPage?: (file: string) => Promise<boolean>;
 }
 
 const LEASE_MS = 6 * 3_600_000;
@@ -83,6 +89,8 @@ interface Shared {
   sleep: (ms: number) => Promise<void>;
   /** Which target holds which branch prefix on which repo. */
   claims: Map<string, string>;
+  /** The targets that asked for a report issue (`reportIssue`), by name. */
+  issueTargets: Map<string, Target>;
 }
 
 /**
@@ -95,6 +103,8 @@ export async function runNight(options: NightOptions, deps: NightDeps = {}): Pro
   let registry: ProcessRegistry | undefined;
   let heartbeat: Heartbeat | undefined;
   let events: EventLog | undefined;
+  let page: { stateDir: string; redactor: Redactor } | undefined;
+  const issueTargets = new Map<string, Target>();
   const startedAt = Date.now();
   let exitCode: ExitCode = 2;
   try {
@@ -105,6 +115,7 @@ export async function runNight(options: NightOptions, deps: NightDeps = {}): Pro
     lock = acquireLock(stateDir);
     const redactor = new Redactor();
     redactor.addEntries(process.env);
+    page = { stateDir, redactor };
     events = new EventLog(stateDir, redactor);
     const names = targetNames(options.targetPaths);
     // The start and the end of every process, so a restart shows in the log.
@@ -114,7 +125,7 @@ export async function runNight(options: NightOptions, deps: NightDeps = {}): Pro
     registry.install();
     heartbeat = new Heartbeat(events, deps.heartbeatMs ?? HEARTBEAT_MS);
     heartbeat.start();
-    const shared: Shared = { stateDir, events, redactor, heartbeat, options, deps, sleep: deps.sleep ?? realSleep, claims: new Map() };
+    const shared: Shared = { stateDir, events, redactor, heartbeat, options, deps, sleep: deps.sleep ?? realSleep, claims: new Map(), issueTargets };
 
     const outcomes: TargetOutcome[] = options.targetPaths.map((file, i) => ({
       name: names[i] ?? `target-${i + 1}`,
@@ -153,6 +164,41 @@ export async function runNight(options: NightOptions, deps: NightDeps = {}): Pro
     events?.append({ job: 'end', event: 'process-end', result: { pid: process.pid, exitCode, ranMs: Date.now() - startedAt } });
     registry?.uninstall();
     lock?.release();
+    if (page !== undefined) await finishPage(options, deps, page);
+    if (page !== undefined && events !== undefined) await finishIssues(options, deps, { ...page, events, targets: issueTargets });
+  }
+}
+
+/** Sends the report as a GitHub issue to the targets that asked for it. A failure is logged and never fails the run. */
+async function finishIssues(options: NightOptions, deps: NightDeps, run: { stateDir: string; redactor: Redactor; events: EventLog; targets: Map<string, Target> }): Promise<void> {
+  if (run.targets.size === 0) return;
+  try {
+    await sendRunIssues({ ...run, log: options.log, env: process.env, sleep: deps.sleep ?? realSleep });
+  } catch (error) {
+    options.log(`Could not send the report as an issue: ${describeError(error)}`);
+  }
+}
+
+/** Writes `report.html` once more, now that the run has ended, and opens it when asked. Never throws. */
+async function finishPage(options: NightOptions, deps: NightDeps, page: { stateDir: string; redactor: Redactor }): Promise<void> {
+  const file = writePageSafely(page.stateDir, page.redactor, options.log);
+  if (file === undefined) return;
+  options.log(`Report page: ${file}`);
+  if (options.open !== true) return;
+  try {
+    await openOrTell(file, options.log, deps.openPage);
+  } catch (error) {
+    options.log(`The page could not be opened (${describeError(error)}). Open it yourself: ${file}`);
+  }
+}
+
+/** The page is a gift on top of report.md: when it cannot be written the run goes on and says so. */
+function writePageSafely(stateDir: string, redactor: Redactor, log: (line: string) => void): string | undefined {
+  try {
+    return writeReportPage(stateDir, redactor);
+  } catch (error) {
+    log(`Could not write report.html: ${describeError(error)}`);
+    return undefined;
   }
 }
 
@@ -175,6 +221,7 @@ async function runTarget(shared: Shared, outcome: TargetOutcome, final: boolean)
     shared.options.log(detail);
     return { status: 'could-not-start', exitCode: 2, detail, retry: false };
   }
+  if (target.reportIssue) shared.issueTargets.set(outcome.name, target);
   const clash = claimBranchPrefix(shared.claims, target, outcome.name);
   if (clash !== undefined) {
     scoped.append({ job: 'target', event: 'target-could-not-start', result: { detail: clash } });
@@ -188,7 +235,7 @@ async function runTarget(shared: Shared, outcome: TargetOutcome, final: boolean)
     shared.options.log(detail);
     return { status: 'not-started-low-disk', exitCode: 2, detail, retry: !final };
   }
-  scoped.append({ job: 'target', event: 'target-started', result: { file: outcome.file, repo: target.repo, final } });
+  scoped.append({ job: 'target', event: 'target-started', result: { file: outcome.file, repo: target.repo, oldRef: target.oldRef, newRef: target.newRef, final } });
   try {
     const result = await runTargetLoop(shared, outcome.name, target, final);
     scoped.append({ job: 'target', event: 'target-finished', result });
@@ -316,4 +363,5 @@ async function writeCombinedReport(shared: Shared, outcomes: TargetOutcome[]): P
     ...sections,
   ].join('\n');
   await writeFile(path.join(shared.stateDir, 'report.md'), shared.redactor.redact(text));
+  writePageSafely(shared.stateDir, shared.redactor, shared.options.log);
 }

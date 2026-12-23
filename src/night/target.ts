@@ -54,6 +54,8 @@ export interface Target {
   provider: ProviderSettings;
   sonar: SonarSettings;
   publish: boolean;
+  /** Open one GitHub issue with the whole morning report when the run ends. Needs `publish`. */
+  reportIssue: boolean;
   maxAttempts: number;
   maxReleases: number;
   usageLimit: { waitMs: number; maxWaits: number };
@@ -94,7 +96,7 @@ export function branchPrefixOf(target: Target, name: string): string {
 
 const TOP_KEYS = [
   'repo', 'oldRef', 'newRef', 'releaseBranch', 'remote', 'prepare', 'build', 'quickCheck', 'allowedPaths', 'check',
-  'map', 'tirion', 'gh', 'provider', 'sonar', 'publish', 'maxAttempts', 'maxReleases', 'usageLimit',
+  'map', 'tirion', 'gh', 'provider', 'sonar', 'publish', 'reportIssue', 'maxAttempts', 'maxReleases', 'usageLimit',
   'commandTimeoutMs', 'retry', 'blockedRetries', 'cleanup', 'minFreeGb', 'branchPrefix', 'freeSpacePath',
 ];
 const REF = /^[A-Za-z0-9_][A-Za-z0-9._/@^~-]*$/;
@@ -204,6 +206,8 @@ export function parseTarget(raw: unknown, baseDir: string): Target {
   const remote = optString(root, 'remote', 'target', issues, 'origin');
   if (!BRANCH.test(remote)) issues.push('remote is not a plain remote name');
   if (root.publish !== undefined && typeof root.publish !== 'boolean') issues.push('publish must be true or false');
+  if (root.reportIssue !== undefined && typeof root.reportIssue !== 'boolean') issues.push('reportIssue must be true or false');
+  else if (root.reportIssue === true && root.publish !== true) issues.push('reportIssue works only with "publish": true: the issue goes to the repository of the pull requests');
   const target: Target = {
     repo: path.resolve(baseDir, str('repo')),
     oldRef,
@@ -226,6 +230,7 @@ export function parseTarget(raw: unknown, baseDir: string): Target {
     provider: parseProvider(root, baseDir, issues),
     sonar: parseSonar(root, baseDir, issues),
     publish: root.publish === true,
+    reportIssue: root.reportIssue === true,
     maxAttempts: readInt(root, 'maxAttempts', 'target', issues, { min: 1, max: 6, fallback: 3 }) ?? 3,
     maxReleases: readInt(root, 'maxReleases', 'target', issues, { min: 1, max: 20, fallback: 6 }) ?? 6,
     usageLimit: {

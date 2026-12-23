@@ -9,7 +9,7 @@ import type { ReleaseContext } from './fix-manager.ts';
 import { keepTried, mapperInput, parseProposals, requestKeyOf, validateProposals, type Rejection } from './mapper.ts';
 import { PlanError } from './errors.ts';
 import { parsePlan, plannerInput, type ReleaseSpec } from './planner.ts';
-import { acceptReport, fallbackReport, renderReport, reporterInput } from './reporter.ts';
+import { NOT_TESTED, acceptReport, fallbackReport, renderReport, reporterInput } from './reporter.ts';
 import { NEW_VERSION_NOTE, ReleaseRun, ensureReleaseBranch, type ReleaseOutcome } from './release.ts';
 import { isRateLimitStop } from '../judge/rate-limit.ts';
 import { describeError, shortText } from '../util/text.ts';
@@ -360,18 +360,11 @@ export function exitCodeFromFacts(facts: { key: string; status: string }[]): 0 |
   return status('final') === 'no-break-found' ? 0 : 1;
 }
 
-const NOT_TESTED = [
-  'Anything outside the configured requests, the Mapper\'s kept proposals and the must-hold checks.',
-  'Concurrent traffic, load and timing.',
-  'The real production data and the real deployment steps.',
-  'Releases were tried one at a time against the lab database, not against production.',
-];
-
 async function reportJob(ctx: NightContext): Promise<JobOutput> {
   const facts = ctx.facts.list();
   let summary: string;
   try {
-    const accepted = acceptReport(await ctx.agents.run('reporter', 'report', reporterInput(facts)));
+    const accepted = acceptReport(await ctx.agents.run('reporter', 'report', reporterInput(facts)), facts);
     summary = accepted ?? fallbackReport(facts);
     if (accepted === undefined) ctx.events.append({ job: 'report', agent: 'reporter', event: 'report-refused' });
   } catch (error) {
