@@ -22,7 +22,7 @@ import {
   parseClaudeReply,
 } from '../src/night/providers.ts';
 import { acceptReport, fallbackReport, renderReport } from '../src/night/reporter.ts';
-import { createFakeSonarGate, createSonarCloudGate, type FetchFn } from '../src/night/sonar.ts';
+import { createFakeSonarGate, createSonarCloudGate, gateFailureText, type FetchFn } from '../src/night/sonar.ts';
 import { Facts, JobStore } from '../src/night/state.ts';
 import { parseTarget } from '../src/night/target.ts';
 import { UsageLimitError } from '../src/night/errors.ts';
@@ -261,6 +261,7 @@ describe('SonarQube gate', () => {
     list?: Reply[];
     status?: Reply[];
     issues?: Reply[];
+    tree?: Reply[];
   }
   const listBody = (sha: string | undefined, key = '7') => ({ pullRequests: [{ key, ...(sha === undefined ? {} : { commit: { sha } }) }] });
   const SHA = 'new0000000000000000000000000000000000001';
@@ -271,7 +272,7 @@ describe('SonarQube gate', () => {
   /** The list of pull requests, the gate status and the issues are three different requests. */
   function gate(routes: Routes, seen: string[] = []) {
     let clock = 0;
-    const calls = { list: 0, status: 0, issues: 0 };
+    const calls = { list: 0, status: 0, issues: 0, tree: 0 };
     return createSonarCloudGate(settings, {
       token: 'sonar-token-1',
       now: () => clock,
@@ -281,7 +282,7 @@ describe('SonarQube gate', () => {
       },
       fetchFn: (url, init) => {
         seen.push(`${url} ${init.headers.authorization ?? ''}`);
-        const kind = url.includes('project_pull_requests') ? 'list' : url.includes('project_status') ? 'status' : 'issues';
+        const kind = url.includes('project_pull_requests') ? 'list' : url.includes('project_status') ? 'status' : url.includes('component_tree') ? 'tree' : 'issues';
         const replies = routes[kind] ?? [() => answer({})];
         const reply = replies[Math.min(calls[kind], replies.length - 1)];
         calls[kind] += 1;
@@ -374,6 +375,63 @@ describe('SonarQube gate', () => {
     // One dropped request does not lose the issues.
     const again = await gate({ issues: [() => answer({}, 503), () => answer({ issues: [{ key: 'A', rule: 'r', severity: 'MINOR', component: 'c', message: 'm' }] })] }).openIssues(pr);
     assert.deepEqual(again.map((issue) => issue.key), ['A']);
+  });
+
+  describe('says why the gate failed', () => {
+    const condition = (metricKey: string, actualValue: string, errorThreshold: string, status = 'ERROR') => ({ status, metricKey, comparator: 'GT', errorThreshold, actualValue });
+    const failing = (...conditions: unknown[]) => ({ projectStatus: { status: 'ERROR', conditions } });
+    const duplication = condition('new_duplicated_lines_density', '3.6', '3');
+    const entry = (file: string, value: string, shape: 'periods' | 'period' = 'periods') => ({
+      path: file,
+      measures: [{ metric: 'new_duplicated_lines', ...(shape === 'periods' ? { periods: [{ index: 1, value }] } : { period: { index: 1, value } }) }],
+    });
+
+    it('keeps the conditions that are not OK, and names the metric, the actual value and the limit', async () => {
+      const seen: string[] = [];
+      const body = failing(condition('new_coverage', '70', '80', 'OK'), duplication, { status: 'NO_VALUE', metricKey: 'new_security_rating' });
+      const result = await gate({ ...ready, status: [() => answer(body)], tree: [() => answer({ components: [] })] }, seen).gate(pr);
+      assert.deepEqual(result.conditions?.map((item) => item.metricKey), ['new_duplicated_lines_density', 'new_security_rating']);
+      assert.deepEqual(result.conditions?.[0], { status: 'ERROR', metricKey: 'new_duplicated_lines_density', comparator: 'GT', errorThreshold: '3', actualValue: '3.6' });
+      const text = gateFailureText(result, []);
+      assert.match(text, /quality gate is ERROR/);
+      assert.match(text, /- new_duplicated_lines_density: actual 3\.6, limit 3 \(fails when above\)/);
+      assert.doesNotMatch(text, /new_coverage/);
+      assert.match(text, /No open issue was read; the failed conditions above are the reason\./);
+      assert.equal(seen.filter((line) => line.includes('component_tree')).length, 1);
+    });
+
+    it('lists the files with new duplicated lines, most first, at most 20, in both shapes of the value', async () => {
+      const seen: string[] = [];
+      const many = Array.from({ length: 25 }, (_, i) => entry(`f${i}.ts`, String(i + 1)));
+      const tree = { components: [entry('packages/lib/x.ts', '3'), entry('old.ts', '5', 'period'), entry('zero.ts', '0'), { path: 'none.ts', measures: [] }, ...many] };
+      const result = await gate({ ...ready, status: [() => answer(failing(duplication))], tree: [() => answer(tree)] }, seen).gate(pr);
+      assert.equal(result.duplicatedFiles?.length, 20);
+      assert.deepEqual(result.duplicatedFiles?.slice(0, 2), [{ path: 'f24.ts', lines: 25 }, { path: 'f23.ts', lines: 24 }]);
+      const small = await gate({ ...ready, status: [() => answer(failing(duplication))], tree: [() => answer({ components: tree.components.slice(0, 4) })] }).gate(pr);
+      assert.deepEqual(small.duplicatedFiles, [{ path: 'old.ts', lines: 5 }, { path: 'packages/lib/x.ts', lines: 3 }]);
+      assert.match(gateFailureText(small, []), /Files with new duplicated lines:\n- old\.ts \(5 new duplicated lines\)\n- packages\/lib\/x\.ts \(3 new duplicated lines\)/);
+      assert.match(seen.find((line) => line.includes('component_tree')) ?? '', /component_tree\?component=proj&pullRequest=7&metricKeys=new_duplicated_lines&qualifiers=FIL&ps=100 /);
+    });
+
+    it('carries on without the files when that request fails, and does not ask for other metrics', async () => {
+      for (const tree of [() => answer({}, 500), () => Promise.reject(new Error('offline')), () => answer({ components: 'x' })]) {
+        const result = await gate({ ...ready, status: [() => answer(failing(duplication))], tree: [tree] }).gate(pr);
+        assert.equal(result.status, 'ERROR');
+        assert.equal(result.conditions?.length, 1);
+        assert.equal(result.duplicatedFiles, undefined);
+      }
+      const seen: string[] = [];
+      const other = await gate({ ...ready, status: [() => answer(failing(condition('new_coverage', '70', '80')))] }, seen).gate(pr);
+      assert.equal(other.conditions?.length, 1);
+      assert.ok(!seen.some((line) => line.includes('component_tree')));
+    });
+
+    it('still lists the open issues of a failed gate, and a gate without conditions reads as before', () => {
+      const issue = { key: 'K', rule: 'js:S1481', severity: 'MAJOR', component: 'repo:a.ts', line: 12, message: 'Remove it' };
+      const withBoth = gateFailureText({ status: 'ERROR', passed: false, detail: '', conditions: [{ status: 'ERROR', metricKey: 'm', comparator: 'LT', errorThreshold: '80', actualValue: '70' }] }, [issue]);
+      assert.match(withBoth, /- m: actual 70, limit 80 \(fails when below\)\nOpen issues:\n- \[MAJOR\] js:S1481 repo:a\.ts:12: Remove it/);
+      assert.equal(gateFailureText({ status: 'WARN', passed: false, detail: '' }, []), 'The SonarQube quality gate is WARN for the pull request.\nOpen issues:\nNo open issues could be read.');
+    });
   });
 
   it('a fake gate plays statuses from a file', async () => {

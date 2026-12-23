@@ -31,14 +31,28 @@ describe('the night loop waits out lost connections', () => {
         goodFix,
       ],
     });
-    const { exitCode, lines } = await runInProcess(fixture);
+    // A fake sleep: a lost connection waits 30 s here, which a test must not do for real.
+    const slept: number[] = [];
+    const sleep = (ms: number): Promise<void> => {
+      slept.push(ms);
+      return ms < 1000 ? new Promise((resolve) => setTimeout(resolve, ms)) : Promise.resolve();
+    };
+    const { exitCode, lines } = await runInProcess(fixture, { sleep });
     assert.equal(exitCode, 0, lines.join('\n'));
+    assert.ok(slept.includes(30_000));
     assert.equal(tirionPrompts(fixture).length, 4, 'Tirion ran three times for the first release and once for the last');
     const release = readFacts(fixture).find((f) => f.key === 'release-1');
     assert.equal(release?.status, 'merged');
     assert.match(release?.detail ?? '', /after 1 attempt\(s\)/);
-    const waits = readEvents(fixture).filter((e) => e.event === 'tirion-interrupted').map((e) => (e.result as { waitMs: number }).waitMs);
-    assert.deepEqual(waits, [1, 2], 'the wait grows');
+    const interrupted = readEvents(fixture).filter((e) => e.event === 'tirion-interrupted').map((e) => e.result as { kind: string; waitMs: number; reason: string });
+    // A lost connection waits 30 s; a usage limit keeps the long, growing wait (here 1 ms, doubled for the second wait).
+    assert.deepEqual(interrupted.map((e) => [e.kind, e.waitMs]), [['connection', 30_000], ['usage-limit', 2]]);
+    assert.match(interrupted[1]?.reason ?? '', /Usage limit reached/);
+    // Only the repeated starts are told that an earlier run was cut off.
+    const prompts = tirionPrompts(fixture).map((p) => p.prompt);
+    assert.doesNotMatch(prompts[0] ?? '', /was cut off/);
+    for (const prompt of prompts.slice(1, 3)) assert.match(prompt, /An earlier run of this same task was cut off\..*`git status` and `git diff` first/);
+    assert.doesNotMatch(prompts[3] ?? '', /was cut off/);
     assert.equal(commitsAhead(fixture), 3);
   });
 

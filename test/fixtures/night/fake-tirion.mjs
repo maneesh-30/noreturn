@@ -1,4 +1,5 @@
 // A stand-in for `tirion --prompt ...`. It never calls a model: it applies the edits a test script lists.
+// An entry may set `unfinished: true`: the fake ends its own turn as incomplete (exit 1) after applying its ops.
 // FAKE_TIRION_SCRIPT: { "attempts": [ { "ops": [...], "killParent": false } ], "byRelease": { "<id>": [ ... ] } }, the last entry repeats.
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -45,6 +46,10 @@ if (entry.transient) {
       rmSync(path.resolve(op.remove), { force: true });
     }
   }
-  console.log(JSON.stringify({ result: 'done' }));
-  process.exit(entry.exit ?? 0);
+  // `unfinished`: Tirion ends its own turn, like "Completion recovery stopped", with exit code 1.
+  const out = entry.unfinished
+    ? { outcome: { status: 'incomplete', incomplete_reason: 'recovery_exhausted' }, exit_code: 1, final_text: 'Completion recovery stopped: the check still fails after one request' }
+    : { result: 'done' };
+  console.log(JSON.stringify(out));
+  process.exit(entry.exit ?? (entry.unfinished ? 1 : 0));
 }

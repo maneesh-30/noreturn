@@ -18,6 +18,8 @@ export interface TirionAttempt {
   ops?: unknown[];
   killParent?: boolean;
   exit?: number;
+  /** Tirion applies its edits, then ends its own turn as incomplete (`recovery_exhausted`, exit 1). */
+  unfinished?: boolean;
   /** Tirion stops with this message and changes nothing, like a lost connection. */
   transient?: string;
 }
@@ -60,7 +62,7 @@ export interface NightSetup {
   attempts: TirionAttempt[];
   /** Attempts of one release, by its id. The default plan's last release changes nothing. */
   byRelease?: Record<string, TirionAttempt[]>;
-  sonar?: { statuses: string[]; issues?: unknown[] };
+  sonar?: { statuses: string[]; issues?: unknown[]; conditions?: unknown[] };
   publish?: boolean;
   maxAttempts?: number;
   planner?: unknown[];
