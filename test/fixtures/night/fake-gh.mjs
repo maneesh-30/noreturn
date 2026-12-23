@@ -28,6 +28,25 @@ if (rest[0] === 'auth' && rest[1] === 'status') {
   state.prs.push({ number, url, head: option('--head'), base: option('--base'), title: option('--title'), body: option('--body') });
   writeFileSync(stateFile, JSON.stringify(state, null, 2));
   console.log(url);
+} else if (rest[0] === 'issue' && (rest[1] === 'create' || rest[1] === 'edit')) {
+  // The text comes in through standard input (`--body-file -`).
+  state.issues ??= [];
+  const body = readFileSync(0, 'utf8');
+  if (rest[1] === 'create') {
+    const number = state.issues.length + 1;
+    state.issues.push({ number, repo: option('--repo'), title: option('--title'), body, edits: 0 });
+    writeFileSync(stateFile, JSON.stringify(state, null, 2));
+    console.log(`https://example.invalid/issues/${number}`);
+  } else {
+    const issue = state.issues.find((item) => String(item.number) === rest.slice(2).find((arg) => /^\d+$/.test(arg)));
+    if (issue === undefined) {
+      console.error('fake gh: no such issue');
+      process.exit(1);
+    }
+    Object.assign(issue, { title: option('--title'), body, edits: issue.edits + 1 });
+    writeFileSync(stateFile, JSON.stringify(state, null, 2));
+    console.log(`https://example.invalid/issues/${issue.number}`);
+  }
 } else {
   console.error(`fake gh does not know: ${rest.join(' ')}`);
   process.exit(1);
